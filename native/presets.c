@@ -279,7 +279,7 @@ static void yin_yang_update(struct scene *s, float dt) {
 
 static const struct preset yin_yang = {
     .interact = 3, .interact_strength = .5, .interact_radius = .12,
-    .name = "yin-yang", .charset = " .,:;irsXA253hMHGS#9B&@·", .cell = 9, .aspect = 9.f / 15, .background = "#080909",
+    .name = "yin-yang", .charset = " ·○●", .cell = 9, .aspect = 9.f / 15, .background = "#080909",
     .resize = yin_yang_resize, .update = yin_yang_update, .pointer_move = fluid_move, .pointer_leave = fluid_leave,
     .glsl =
 "uniform vec2 center;uniform float radius,rot,moving;uniform sampler2D flow;\n"
@@ -292,17 +292,19 @@ static const struct preset yin_yang = {
 "  float ring=0.0;\n"
 "  for(int i=0;i<8;i++){vec3 k=u_clicks[i];\n"
 "    if(k.z<1.3)ring=max(ring,(1.0-k.z/1.3)*step(abs(length((uv-k.xy)*u_size)-k.z*0.7*radius),5.0));}\n"
-"  if(ring>0.0)return vec4(vec3(143.0,230.0,218.0)/255.0*ring*0.7+0.1,1.0);\n"
+"  if(ring>0.0)return vec4(vec3(143.0,230.0,218.0)/255.0*ring*0.7+0.1,0.6667);\n"
 "  if(r>1.035)return vec4(vec3(143.0,230.0,218.0)/255.0*f.z,f.z*0.5);\n"
 "  bool white=q.x-0.42*sin(3.14159265*q.y)<0.0;\n"
 "  if(length(q-vec2(0.0,0.5))<0.14)white=false;\n"
 "  if(length(q+vec2(0.0,0.5))<0.14)white=true;\n"
-"  float grain=(sin(q.x*32.0+q.y*17.0)+cos(q.y*29.0-q.x*13.0))*0.5;\n"
-"  float shade=clamp(floor((r>0.92?0.55:0.58+grain*0.12)*22.0),0.0,22.0);\n"
+"  // Two glyphs carry the emblem and no others: the open circle for yang, the filled one for yin,\n"
+"  // and the dotted rim between them. The grain that used to live here picked a different\n"
+"  // letter for every shade of the same half, so the taijitu read as noise, not as a symbol.\n"
+"  float level=r>0.92?0.3333:(white?0.6667:1.0);\n"
 "  float glow=max(0.0,1.0-length(s/u_size)*2.3)+f.z*0.8;\n"
 "  vec3 color=white?(vec3(196.0,208.0,206.0)+glow*vec3(59.0,47.0,49.0))/255.0\n"
 "                  :(vec3(30.0,91.0,91.0)+glow*vec3(24.0,55.0,55.0))/255.0;\n"
-"  return vec4(color,shade/23.0);\n"
+"  return vec4(color,level);\n"
 "}\n",
 };
 
