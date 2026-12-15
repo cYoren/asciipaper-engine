@@ -1,7 +1,8 @@
-# asciipaper engine
+# Asciipaper engine
 
-A small GPU renderer that turns one GLSL function into animated ASCII art, and gives it
-back to you as a live wallpaper, a page background, a looping video, a GIF or a still.
+**The open-source wallpaper engine for Linux, the web and AI agents.** A small GPU renderer
+that turns one GLSL function into animated ASCII art, and gives it back to you as a live
+wallpaper, a page background, a looping video, a GIF or a still. MIT licensed.
 
 It is built to be driven by an agent (or by hand): write `vec4 cell(vec2 uv)`, render a
 frame to look at it, change something, render again, export when it is right.
@@ -17,10 +18,26 @@ The engine runs that once per character cell, maps brightness to a glyph from a 
 draws every cell with its own colour. Per frame the CPU only sets uniforms, so a whole
 screen of characters costs about as much as one full-screen quad.
 
-**[ASCII Paper](https://cyoren.github.io/asciipaper/)** is the app built on this engine
-(Studio, Discover packs, community, Windows / Linux / macOS / Android apps).
+**[Asciipaper](https://cyoren.github.io/asciipaper/)** (formerly ASCII Paper) is the app built
+on this engine: Studio, Discover packs, community, and apps for Linux, Android, macOS and
+Windows.
 
 [![cYoren/asciipaper-engine MCP server](https://glama.ai/mcp/servers/cYoren/asciipaper-engine/badges/score.svg)](https://glama.ai/mcp/servers/cYoren/asciipaper-engine)
+
+## A wallpaper engine for every platform
+
+| Platform | How the engine runs there | Start here |
+|---|---|---|
+| Linux (Wayland) | Native C host with OpenGL ES and layer-shell: a live wallpaper per output on Hyprland, Omarchy, KDE Plasma, Sway, niri, COSMIC, river, Wayfire and labwc | `./native/asciipaper-engine plasma` |
+| Linux (GNOME, X11) | No layer-shell: render a still and set it as the desktop background | `--snapshot wallpaper.png` |
+| Web and embeds | WebGL 1 runtime with the same shaders and specs | `wallpapers/embed.html`, `asciipaper.ascii()` |
+| Android | WebGL runtime in a WebView live wallpaper inside Asciipaper on Google Play | [Asciipaper for Android](https://cyoren.github.io/asciipaper/wallpaper-engine-android.html) |
+| macOS | WebGL runtime in WKWebView inside Asciipaper on the Mac App Store | [Asciipaper for Mac](https://cyoren.github.io/asciipaper/wallpaper-engine-macos.html) |
+| Windows | WebGL runtime in WebView2 inside the Asciipaper app; exports for Wallpaper Engine and Lively | [Asciipaper for Windows](https://cyoren.github.io/asciipaper/wallpaper-engine-windows.html) |
+| AI agents | Deterministic snapshot loop with no server, account or network; the app adds an MCP server | [llms.txt](llms.txt) and the loop below |
+
+The renderer here is the whole wallpaper engine: the apps add the Studio, packs, store builds
+and community, not rendering rules.
 
 ## What you can make with it
 
@@ -95,7 +112,7 @@ Three details that bite:
   yourself.
 - With those undone, sound can be spent where it reads: on the colour (`ink * (1.0 + u_audio)`, after
   dividing out the engine's factor, or you brighten twice), on the pace of the animation, on a glow.
-  That is what `asciimagic.glsl` in ASCII Paper does for a ported piece, and its pointer work (lean,
+  That is what `asciimagic.glsl` in Asciipaper does for a ported piece, and its pointer work (lean,
   magnify, ring on click) is plain uv, which needs none of this.
 - **Two renderers, one language.** The C engine and the WebGL runtime run the same shaders
   and specs, so a wallpaper previewed in a browser is pixel-compatible on a desktop.
@@ -123,9 +140,9 @@ Read next: the spec and uniform reference below, `llms.txt`, and the two example
 
 ### What the app uses
 
-[ASCII Paper](https://github.com/cYoren/asciipaper-pro) is the app built on this engine.
-It does not fork the renderer either: it pins this repository at a commit and vendors these
-files unchanged.
+[Asciipaper](https://cyoren.github.io/asciipaper/), formerly ASCII Paper, is the app built on
+this engine. It does not fork the renderer either: it pins this repository at a commit and
+vendors these files unchanged.
 
 | Platform | Renderer | File |
 |---|---|---|

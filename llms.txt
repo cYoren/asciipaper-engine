@@ -1,8 +1,27 @@
-# asciipaper engine
+# Asciipaper engine
 
-> A GPU renderer that turns one GLSL function into animated ASCII art: live wallpapers,
-> page backgrounds, looping GIFs and stills. Native C (Wayland layer-shell, OpenGL ES) plus
-> a WebGL 1 runtime that runs the same shaders and specs. Made to be driven by an agent.
+> The open-source wallpaper engine for Linux, the web and AI agents (MIT). A GPU renderer
+> that turns one GLSL function into animated ASCII art: live wallpapers, page backgrounds,
+> looping GIFs and stills. Native C (Wayland layer-shell, OpenGL ES) plus a WebGL 1 runtime
+> that runs the same shaders and specs. Made to be driven by an agent.
+
+## Wallpaper engine for every platform
+
+- **Linux (Wayland):** native C renderer with layer-shell, one live wallpaper per output on
+  Hyprland, Omarchy, KDE Plasma, Sway, niri, COSMIC, river, Wayfire and labwc. Free app.
+- **Linux (GNOME, X11):** no layer-shell; render a still with `--snapshot` for the desktop background.
+- **Web and embeds:** WebGL 1 runtime with the same shaders and specs (`wallpapers/embed.html`,
+  `asciipaper.ascii()`), running in any modern browser.
+- **Android:** WebGL runtime in the Asciipaper live wallpaper (Google Play):
+  https://cyoren.github.io/asciipaper/wallpaper-engine-android.html
+- **macOS:** WebGL runtime in the Asciipaper app (Mac App Store):
+  https://cyoren.github.io/asciipaper/wallpaper-engine-macos.html
+- **Windows:** WebGL runtime in the Asciipaper app (in preparation for the Microsoft Store);
+  exports for Wallpaper Engine and Lively:
+  https://cyoren.github.io/asciipaper/wallpaper-engine-windows.html
+- **AI agents:** deterministic snapshot loop, no server/account/network; the app adds an MCP server.
+- **App, platform pages and store links:** https://cyoren.github.io/asciipaper/ and
+  https://cyoren.github.io/asciipaper/llms.txt
 
 ## Quick start
 
@@ -50,11 +69,11 @@ A shader's first line may be `// defaults: {"speed": 1}`.
 
 ## Parity with the app
 
-The ASCII Paper app vendors this repository: same renderer, same spec loader, same look
+The Asciipaper app vendors this repository: same renderer, same spec loader, same look
 catalog, same shaders, byte for byte (its `vendor/VENDOR.json` pins the commit and the build
 fails on drift). Any spec or `asciipaper:v1:` look code renders identically in both.
 
 ## License
 
-MIT. `fluid` is a port of asciify (MIT). The app built on this engine is ASCII Paper:
-https://cyoren.github.io/asciipaper/
+MIT. `fluid` is a port of asciify (MIT). The app built on this engine is Asciipaper (formerly
+ASCII Paper): https://cyoren.github.io/asciipaper/
