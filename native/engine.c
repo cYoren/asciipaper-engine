@@ -90,6 +90,7 @@ static const char *spec_path, *lib_dir = ".";
 static char spec_shader[4096];   // the spec's shader file, when it has one
 static const struct preset *pending;   // a reloaded spec waiting for a GL context to compile in
 static const char *snapshot;           // render once to this PNG instead of running
+static const char *text_out;           // write the frame as plain text to this file
 
 static struct { double fps, idle_fps, quality, pointer, speed; int clicks; } options = {24, 12, 1, 1, 1, 0};   // speed: calm < 1 < lively
 // Host-fed reactivity (u_audio, u_tilt): a host app posts these while it draws; a render asks for them.
@@ -279,12 +280,12 @@ static void setup(struct output *o) {
     o->buf_w = fmax(1, round(o->width * density));
     o->buf_h = fmax(1, round(o->height * density));
     if (o->viewport) wp_viewport_set_destination(o->viewport, o->width, o->height);
-    if (snapshot && !o->egl) {
+    if ((snapshot || text_out) && !o->egl) {
         EGLint size[] = {EGL_WIDTH, o->buf_w, EGL_HEIGHT, o->buf_h, EGL_NONE};
         o->egl = eglCreatePbufferSurface(egl_display, egl_config, size);
         make_current(o);
         if (!glyph_prog) init_gl();
-    } else if (snapshot) {
+    } else if (snapshot || text_out) {
         make_current(o);
     } else if (!o->egl_window) {
         o->egl_window = wl_egl_window_create(o->surface, o->buf_w, o->buf_h);
@@ -435,7 +436,7 @@ static void draw(struct output *o, double now) {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     // Ask to be told when the compositor shows this frame. Until then we don't draw another, so a
     // monitor the compositor isn't painting (asleep, covered) costs nothing.
-    if (snapshot) return;
+    if (snapshot || text_out) return;
     wl_callback_add_listener(wl_surface_frame(o->surface), &frame_listener, o);
     o->frame_pending = 1;
     eglSwapBuffers(egl_display, o->egl);
@@ -630,7 +631,49 @@ static void arm(int timer, double fps) {
     timerfd_settime(timer, 0, &(struct itimerspec){{ns / 1000000000L, ns % 1000000000L}, {0, ns ? 1 : 0}}, NULL);
 }
 
-// --snapshot: one virtual monitor on a pbuffer, simulated for a few seconds at 30 fps, saved as PNG.
+// Read the cell grid's glyph indices back from the cells FBO and write them as plain text, one
+// character per cell. The cell shader stores the glyph index in R (see CELL_MAIN), so this reads
+// that result instead of re-deriving levels.
+static int dump_text(struct output *o, const char *path) {
+    struct scene *s = &o->scene;
+    size_t count = (size_t)s->cols * s->rows;
+    uint8_t *pixels = malloc(count * 4);
+    if (!pixels) return 1;
+    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
+    glReadPixels(0, 0, s->cols, s->rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    const char *glyph[256];
+    int glyph_len[256], n = 0;
+    if (P->charset) {
+        for (const char *c = P->charset; *c && n < 256; c = g_utf8_next_char(c)) {
+            glyph[n] = c;
+            glyph_len[n] = (int)(g_utf8_next_char(c) - c);
+            n++;
+        }
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
+        free(pixels);
+        return 1;
+    }
+    int ok = 1;
+    for (int row = s->rows - 1; row >= 0 && ok; row--) {   // GL rows start at the bottom
+        for (int col = 0; col < s->cols; col++) {
+            int index = pixels[((size_t)row * s->cols + col) * 4];
+            if (index >= n) ok = fputc(' ', f) != EOF;
+            else ok = fwrite(glyph[index], 1, (size_t)glyph_len[index], f) == (size_t)glyph_len[index];
+            if (!ok) break;
+        }
+        if (ok && row > 0) ok = fputc('\n', f) != EOF;
+    }
+    if (fclose(f) != 0) ok = 0;
+    free(pixels);
+    if (!ok) fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
+    return ok ? 0 : 1;
+}
+
+// --snapshot/--text: one virtual monitor on a pbuffer, simulated for a few seconds at 30 fps.
 static int take_snapshot(int width, int height, double seconds, float px, float py, double record_fps, double warmup) {
     egl_display = eglGetPlatformDisplay(0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */, EGL_DEFAULT_DISPLAY, NULL);
     EGLint count;
@@ -671,6 +714,8 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
         if (px >= 0) { o->pointer.inside = 1; o->pointer.moved = now; if (P->pointer_move && o->scene.state) P->pointer_move(&o->scene); }
         draw(o, now);
     }
+    if (text_out && dump_text(o, text_out)) return 1;
+    if (!snapshot) return 0;
     glReadPixels(0, 0, o->buf_w, o->buf_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     cairo_surface_t *image = cairo_image_surface_create(CAIRO_FORMAT_RGB24, o->buf_w, o->buf_h);
     uint32_t *out = (uint32_t *)cairo_image_surface_get_data(image);
@@ -689,7 +734,7 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
 
 static void usage(const char *argv0) {
     fprintf(stderr, "usage: %s PRESET | --spec WALLPAPER.json [--lib DIR]\n"
-                    "       [--snapshot OUT.png|- [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]]\npresets:", argv0);
+                    "       [--snapshot OUT.png|-] [--text OUT.txt] [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]\npresets:", argv0);
     for (int i = 0; presets[i]; i++) fprintf(stderr, " %s", presets[i]->name);
     fputc('\n', stderr);
     exit(2);
@@ -702,6 +747,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec_path = argv[++i];
         else if (!strcmp(argv[i], "--snapshot") && i + 1 < argc) snapshot = argv[++i];
+        else if (!strcmp(argv[i], "--text") && i + 1 < argc) text_out = argv[++i];
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &snap_w, &snap_h);
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) snap_seconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--pointer") && i + 1 < argc) sscanf(argv[++i], "%f,%f", &snap_x, &snap_y);
@@ -722,7 +768,7 @@ int main(int argc, char **argv) {
     load_options();
 
     wl_list_init(&outputs);
-    if (snapshot) {
+    if (snapshot || text_out) {
         options.quality = 1;
         return take_snapshot(fmax(16, snap_w), fmax(16, snap_h), snap_seconds, snap_x, snap_y, record_fps, warmup);
     }

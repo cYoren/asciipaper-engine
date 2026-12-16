@@ -45,6 +45,7 @@ and community, not rendering rules.
 |---|---|
 | live wallpaper on a Wayland desktop | `./native/asciipaper-engine plasma` |
 | still image, any resolution | `./native/asciipaper-engine --spec wallpapers/specs/plasma.json --lib wallpapers/lib --snapshot plasma.png --size 3840x2160 --seconds 4` |
+| plain text frame | `./native/asciipaper-engine --spec wallpapers/specs/plasma.json --lib wallpapers/lib --text plasma.txt --size 640x360 --seconds 2` |
 | video or GIF | `--record 30 --warmup 2 \| ffmpeg -f rawvideo -pix_fmt bgra -s 1920x1080 -r 30 -i - out.mp4` |
 | background inside a web page | a `<canvas>` plus `asciipaper.ascii({canvas, glsl})` (see `wallpapers/embed.html`) |
 | a picture, GIF or video as characters | `python3 tools/import_media.py photo.jpg -o out/` → a spec, its media and its frames |
@@ -181,7 +182,8 @@ python3 -m http.server -d wallpapers 8000                # then /run.html?spec=s
 ```
 
 Useful flags: `--spec FILE`, `--lib DIR` (where `media.glsl` lives), `--snapshot OUT.png`,
-`--size WxH`, `--seconds S`, `--pointer X,Y`, `--audio 0..1`, `--tilt X,Y`, `--record FPS`,
+`--text OUT.txt` (the frame as a plain text grid, one character per cell), `--size WxH`,
+`--seconds S`, `--pointer X,Y`, `--audio 0..1`, `--tilt X,Y`, `--record FPS`,
 `--warmup S`, `--headless`. `--pointer`, `--audio` and `--tilt` fill the host-fed uniforms,
 so a shader that reacts to them renders the same way offscreen every time.
 
