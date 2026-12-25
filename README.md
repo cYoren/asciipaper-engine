@@ -1,3 +1,7 @@
+<!--
+Status: current. Last verified: 2026-12-25 (docs cleanup classification, not a line-by-line check against code).
+Source of truth: this README for user-facing engine behaviour; llms.txt is the machine-facing summary and must be updated in the same PR when platforms, flags or uniforms change. Docs index and write rules: AGENTS.md.
+-->
 # Asciipaper engine
 
 **The open-source wallpaper engine for Linux, the web and AI agents.** A small GPU renderer

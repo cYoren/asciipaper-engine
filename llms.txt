@@ -16,7 +16,7 @@
   https://cyoren.github.io/asciipaper/wallpaper-engine-android.html
 - **macOS:** WebGL runtime in the Asciipaper app (Mac App Store):
   https://cyoren.github.io/asciipaper/wallpaper-engine-macos.html
-- **Windows:** WebGL runtime in the Asciipaper app (in preparation for the Microsoft Store);
+- **Windows:** WebGL runtime in the Asciipaper app (store status lives on the Windows page below, not here);
   exports for Wallpaper Engine and Lively:
   https://cyoren.github.io/asciipaper/wallpaper-engine-windows.html
 - **AI agents:** deterministic snapshot loop, no server/account/network; the app adds an MCP server.

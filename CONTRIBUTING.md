@@ -1,4 +1,8 @@
-# Contributing to ASCII Paper
+<!--
+Status: current. Last verified: 2026-12-25 (docs cleanup classification).
+Source of truth: this file for contribution licensing and sign-off; LICENSE for the licence grant. Docs index and write rules: AGENTS.md.
+-->
+# Contributing to the Asciipaper engine
 
 
 ## Licensing of contributions
