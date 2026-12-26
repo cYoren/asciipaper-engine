@@ -35,6 +35,7 @@ const specs = {
   '/specs/media-a.json': {title:'Media A', media:'/image.png', shader:MEDIA_SHADER, ...look},
   '/specs/media-b.json': {title:'Media B', media:'/image.png?v=2', shader:MEDIA_SHADER, ...look},
   '/specs/plain.json': {title:'Plain', shader:PLAIN, ...look},
+  '/specs/blocks.json': {title:'Blocks', shader:PLAIN, ...look, charset:'\u2588\u2588', cell:10, aspect:.3},
   '/specs/plain-scene.json': {title:'Plain', scene:'flow', shader:PLAIN, ...look},
   '/specs/broken-glsl.json': {title:'Broken', shader:'vec4 cell(vec2 uv){ this is not glsl }', ...look},
   '/specs/missing-media.json': {title:'Missing', media:'/missing.png', shader:MEDIA_SHADER, ...look},
@@ -266,6 +267,17 @@ try {
       const real = window.fetch;
       window.fetch = async (...args) => { const r = await real(...args); return {ok:false, status:0, json:() => r.json(), text:() => r.text()}; };
       try { await asciipaper.load('/specs/good.json'); } finally { window.fetch = real; }
+      return true;
+    })()`],
+    ['full blocks touch, even when the cell is taller than the font', `(async()=>{
+      await asciipaper.load('/specs/blocks.json');
+      const shot = asciipaper.capture(); window.__step(33);
+      const image = await createImageBitmap(await shot), c = document.createElement('canvas');
+      c.width = image.width; c.height = image.height;
+      const g = c.getContext('2d'); g.drawImage(image, 0, 0);
+      const px = g.getImageData(0, 0, c.width, c.height).data;
+      let dark = 0; for (let i = 0; i < px.length; i += 4) if (px[i] < 250) dark++;
+      if (dark) throw Error(dark + ' of ' + px.length / 4 + ' pixels are dark');
       return true;
     })()`],
     ['one bad frame does not stop the wallpaper', `(async()=>{
