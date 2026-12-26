@@ -188,6 +188,7 @@ try {
       if (asciipaper.beat !== 0) throw Error('heartbeat advanced while nothing drew: ' + asciipaper.beat);
       if (!window.__reported.some(e => /media cannot be read/i.test(e)))
         throw Error('taint error not reported: ' + JSON.stringify(window.__reported));
+      if (window.__reported.filter(e => /media cannot be read/i.test(e)).length !== 1) throw Error('one problem was reported on every frame');
       return true;
     })()`],
     ['missing WebGL context throws a clear error and cleans up', `(async()=>{
@@ -259,6 +260,24 @@ try {
       if (await asciipaper.patch('/specs/plain-scene.json')) throw Error('patch accepted a different scene');
       return true;
     })()`],
+    ['a file read from disk has status 0 and still loads', `(async()=>{
+      const real = window.fetch;
+      window.fetch = async (...args) => { const r = await real(...args); return {ok:false, status:0, json:() => r.json(), text:() => r.text()}; };
+      try { await asciipaper.load('/specs/good.json'); } finally { window.fetch = real; }
+      return true;
+    })()`],
+    ['one bad frame does not stop the wallpaper', `(async()=>{
+      await asciipaper.load('/specs/good.json');
+      window.__step(33);
+      const draw = WebGLRenderingContext.prototype.drawArrays, before = asciipaper.beat;
+      WebGLRenderingContext.prototype.drawArrays = () => { throw Error('hiccup'); };
+      window.__step(33);
+      WebGLRenderingContext.prototype.drawArrays = draw;
+      if (asciipaper.beat !== before) throw Error('a failed frame counted as healthy');
+      window.__step(33);
+      if (asciipaper.beat <= before) throw Error('the wallpaper never came back');
+      return true;
+    })()`],
     ['capture times out, restores paused, and normal capture works', `(async()=>{
       await asciipaper.load('/specs/good.json');
       window.__step(33);
@@ -266,7 +285,7 @@ try {
       const pending = asciipaper.capture();
       const outcome = await Promise.race([
         pending.then(() => ({ok:true}), e => ({error:String(e.message || e)})),
-        new Promise(ok => setTimeout(() => ok({hung:true}), 4000)),
+        new Promise(ok => setTimeout(() => ok({hung:true}), 12000)),
       ]);
       if (outcome.hung) throw Error('capture hung');
       if (!/timed out/i.test(outcome.error || '')) throw Error('unexpected capture result: ' + JSON.stringify(outcome));

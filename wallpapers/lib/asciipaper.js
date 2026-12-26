@@ -412,9 +412,9 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
             const i = captures.indexOf(entry);
             if (i >= 0) captures.splice(i, 1);
             finish(new Error('Image capture timed out'));
-          }, 2000);
-          entry.run = () => canvas.toBlob(b => b ? finish(null, b) : finish(new Error('Image capture failed')), 'image/png');
-          if (dead || failure) finish(new Error(dead ? 'Scene was replaced' : 'Scene stopped drawing'));
+          }, 10000);
+          entry.run = () => clearTimeout(entry.timer) || canvas.toBlob(b => b ? finish(null, b) : finish(new Error('Image capture failed')), 'image/png');
+          if (dead) finish(new Error('Scene was replaced'));
           else captures.push(entry);
         });
       } finally { if (paused) set({paused: true}); }
@@ -438,7 +438,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
     };
     let previous = 0;
     function frame(now) {
-      if (dead || failure) return;
+      if (dead) return;
       rafId = requestAnimationFrame(frame);
       try {
         const dt = (previous ? Math.min(.1, (now - previous) / 1000) : 1 / 60) * options.speed * cfg.pace; previous = now;
@@ -466,11 +466,12 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, scene.cols, scene.rows); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
         gl.useProgram(glyphProg); gl.uniform1f(glyphProg.u('time'), scene.time); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        beat = now;
+        beat = now; failure = null;
         for (const entry of captures.splice(0)) entry.run();
       } catch (error) {
-        failure = error; cancelAnimationFrame(rafId); rafId = 0;
-        reportError(error);
+        // Said once, and tried again on the next frame: a passing problem must not freeze the wallpaper for good.
+        if (!failure) reportError(error);
+        failure = error;
       }
     }
     rafId = requestAnimationFrame(frame);
@@ -565,7 +566,8 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
   // shader, its `// defaults:` line, and the media element.
   async function fetchResource(url, what) {
     const response = await fetch(url, {cache: 'no-store'});
-    if (!response.ok) throw new Error(`asciipaper: could not load ${what}: HTTP ${response.status} ${url}`);
+    // WebKit answers a file:// request with status 0, and rejects the fetch when the file is missing.
+    if (!response.ok && response.status !== 0) throw new Error(`asciipaper: could not load ${what}: HTTP ${response.status} ${url}`);
     return response;
   }
   async function resolveSpec(url) {
@@ -583,7 +585,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
       const finish = error => {
         if (done) return;
         done = true;
-        el.removeEventListener('load', ok); el.removeEventListener('loadeddata', ok); el.removeEventListener('error', bad);
+        clearTimeout(timer); el.removeEventListener('load', ok); el.removeEventListener('loadeddata', ok); el.removeEventListener('error', bad);
         error ? reject(error) : resolve();
       };
       const ok = () => {
@@ -591,6 +593,8 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         else finish();
       };
       const bad = () => finish(new Error('asciipaper: media failed to load: ' + url));
+      // A browser that saves power may hold a clip back until somebody touches the page. Then the scene starts without it.
+      const timer = setTimeout(finish, 10000);
       if (el instanceof HTMLImageElement) {
         if (el.complete) return el.naturalWidth ? finish() : bad();
         el.addEventListener('load', ok); el.addEventListener('error', bad);
