@@ -321,6 +321,29 @@ static void init_gl(void) {
     if (!use_preset(P)) exit(1);
 }
 
+// The solid block characters U+2580 to U+259F as left, top, right, bottom in parts of a cell (as asciipaper.js).
+// Returns how many rectangles; 0 for all other characters.
+static int block_rects(gunichar code, double r[4][4]) {
+    int n = (int)code - 0x2580;
+    if (n < 0 || n > 31 || (n > 16 && n < 20)) return 0;
+    r[0][0] = r[0][1] = 0; r[0][2] = r[0][3] = 1;
+    if (n == 0) r[0][3] = .5;
+    else if (n <= 8) r[0][1] = 1 - n / 8.0;
+    else if (n < 16) r[0][2] = (16 - n) / 8.0;
+    else if (n == 16) r[0][0] = .5;
+    else if (n == 20) r[0][3] = .125;
+    else if (n == 21) r[0][0] = .875;
+    if (n < 22) return 1;
+    // 1 top left, 2 top right, 4 bottom left, 8 bottom right
+    static const int quarters[] = {4, 8, 1, 13, 9, 7, 11, 2, 6, 14};
+    int count = 0;
+    for (int i = 0; i < 4; i++) if (quarters[n - 22] >> i & 1) {
+        r[count][0] = i & 1 ? .5 : 0; r[count][1] = i & 2 ? .5 : 0;
+        r[count][2] = r[count][0] + .5; r[count][3] = r[count][1] + .5; count++;
+    }
+    return count;
+}
+
 // Glyphs rasterized at the exact cell size in drawn pixels, laid out as asciipaper.js does.
 static int build_atlas(struct output *o) {
     int n = glyph_count(P), tile = (int)ceil(o->cell_w) + PAD * 2, row_h = (int)ceil(o->cell_h) + PAD * 2;
@@ -339,7 +362,8 @@ static int build_atlas(struct output *o) {
     pango_font_description_set_absolute_size(font, .9 * fmin(o->cell_w / (wide ? 1 : .55), o->cell_h) * PANGO_SCALE);
     if (P->weight) pango_font_description_set_weight(font, P->weight);
     pango_layout_set_font_description(layout, font);
-    // Block characters have to touch: whatever the font's full block leaves open, all of them stretch over (as asciipaper.js).
+    // Solid block characters are drawn, not taken from the font. The shades keep the font's texture, stretched over
+    // what its full block leaves open (as asciipaper.js).
     PangoRectangle full, line;
     // Without hinting, which rounds to pixels: the stretch would magnify that.
     PangoLayout *blocks = pango_cairo_create_layout(cr);
@@ -362,9 +386,23 @@ static int build_atlas(struct output *o) {
         // textAlign center, textBaseline middle
         double x = (i % columns) * tile + PAD + o->cell_w / 2, y = (i / columns) * row_h + PAD + o->cell_h / 2;
         gunichar u = g_utf8_get_char(c);
+        double r[4][4];
+        int solid = block_rects(u, r);
         cairo_save(cr);
         cairo_translate(cr, x, y);
-        int block = u >= 0x2580 && u <= 0x259f && (sx > 1 || sy > 1);
+        if (solid) {
+            cairo_translate(cr, -o->cell_w / 2, -o->cell_h / 2);
+            cairo_set_operator(cr, CAIRO_OPERATOR_ADD);   // two halves of a pixel make a whole one
+            for (int k = 0; k < solid; k++) {   // outer edges reach into the padding, so neighbours touch
+                double l = r[k][0] > 0 ? r[k][0] * o->cell_w : -1, t = r[k][1] > 0 ? r[k][1] * o->cell_h : -1;
+                double right = r[k][2] < 1 ? r[k][2] * o->cell_w : o->cell_w + 1, bottom = r[k][3] < 1 ? r[k][3] * o->cell_h : o->cell_h + 1;
+                cairo_rectangle(cr, l, t, right - l, bottom - t);
+                cairo_fill(cr);
+            }
+            cairo_restore(cr);
+            continue;
+        }
+        int block = u >= 0x2591 && u <= 0x2593 && (sx > 1 || sy > 1);
         if (block) {
             pango_layout_set_text(blocks, c, g_utf8_next_char(c) - c);
             cairo_scale(cr, sx, sy);
