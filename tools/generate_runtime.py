@@ -10,10 +10,27 @@ import json
 from pathlib import Path
 import re
 import math
+import os
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = ("HEADER", "QUAD", "CELL_MAIN", "GLYPHS")
 LEGACY = ("fluid", "flow", "matrix", "yin-yang")
+
+
+def one_match(pattern, text, what, flags=0, group=1):
+    """Extract one match, failing loudly if a pattern is missing or ambiguous."""
+    found = list(re.finditer(pattern, text, flags))
+    if len(found) != 1:
+        raise ValueError(f"{what}: expected exactly one match, found {len(found)}")
+    return found[0].group(group)
+
+
+def optional_match(pattern, text, what, flags=0, group=1):
+    found = list(re.finditer(pattern, text, flags))
+    if len(found) > 1:
+        raise ValueError(f"{what}: expected at most one match, found {len(found)}")
+    return found[0].group(group) if found else None
 
 
 def legacy_resources(root):
@@ -24,25 +41,26 @@ def legacy_resources(root):
     outputs = {}
     for name in LEGACY:
         variable = name.replace('-', '_')
-        body = re.search(r"static const struct preset " + variable + r" = \{(.*?)\n\};", native, re.S)[1]
-        shader = re.search(r'\.glsl\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+),', body)
-        shader = ''.join(ast.literal_eval(v) for v in re.findall(r'"(?:[^"\\]|\\.)*"', shader[1])) if shader else 'vec4 cell(vec2 uv){return texture2D(u_data,uv);}'
+        body = one_match(r"static const struct preset " + variable + r" = \{(.*?)\n\};", native,
+                         name + " descriptor", re.S)
+        shader = optional_match(r'\.glsl\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+),', body, name + ".glsl")
+        shader = ''.join(ast.literal_eval(v) for v in re.findall(r'"(?:[^"\\]|\\.)*"', shader)) if shader else 'vec4 cell(vec2 uv){return texture2D(u_data,uv);}'
         spec = {"title": name.capitalize(), "scene": name, "shader": shader}
         for key in ("charset", "background", "font"):
-            value = re.search(r'\.' + key + r'\s*=\s*("(?:[^"\\]|\\.)*")', body)
+            value = optional_match(r'\.' + key + r'\s*=\s*("(?:[^"\\]|\\.)*")', body, name + "." + key)
             if value:
-                spec[key] = ast.literal_eval(value[1])
+                spec[key] = ast.literal_eval(value)
         for key, field in (("cell","cell"),("aspect","aspect"),("maxCells","max_cells"),("time","time"),("period","period")):
-            value = re.search(r'\.' + field + r'\s*=\s*([^,\n]+)', body)
+            value = optional_match(r'\.' + field + r'\s*=\s*([^,\n]+)', body, name + "." + field)
             if value:
-                expression = re.sub(r'(?<=[\d.])f\b', '', value[1]).replace('M_PI', str(math.pi))
+                expression = re.sub(r'(?<=[\d.])f\b', '', value).replace('M_PI', str(math.pi))
                 tree = ast.parse(expression, mode='eval')
                 if any(not isinstance(n, (ast.Expression,ast.Constant,ast.BinOp,ast.Mult,ast.Div,ast.Add,ast.Sub,ast.UnaryOp,ast.USub)) for n in ast.walk(tree)):
                     raise ValueError('Unsupported scene descriptor: ' + expression)
                 spec[key] = eval(compile(tree,'scene descriptor','eval'),{"__builtins__":{}})
         outputs['wallpapers/specs/' + name + '.json'] = json.dumps(spec, ensure_ascii=False, indent=2) + '\n'
         html = (root / 'wallpapers' / (name + '.html')).read_text()
-        script = re.findall(r'<script(?: type="module")?>(.*?)</script>',html,re.S)[-1]
+        script = one_match(r'<script(?: type="module")?>(.*?)</script>', html, name + ".html inline script", re.S)
         script = re.sub(r'^import .*?;\n', '', script, flags=re.M)
         js += 'scenes[' + json.dumps(name) + '] = function(asciipaper) {\n' + script + '\n};\n'
     js += '''export function run(name, spec) {
@@ -63,16 +81,42 @@ def legacy_resources(root):
 def shaders(source):
     result = {}
     for name in NAMES:
-        match = re.search(r"\bconst " + name + r" = ([`'])(.*?)\1;", source, re.S)
-        if not match:
-            raise ValueError(f"Missing shader constant {name}")
-        text = match[2]
+        declarations = list(re.finditer(r"^[ \t]*const\s+" + name + r"\b", source, re.M))
+        if len(declarations) != 1:
+            raise ValueError(f"{name}: expected exactly one shader constant, found {len(declarations)}")
+        text = one_match(r"^[ \t]*const\s+" + name + r"\s*=\s*([`'])(.*?)\1;[ \t]*$", source,
+                         name + " shader literal", re.S | re.M, group=2)
         # Fail explicitly if JS syntax stops being a literal shader. Never ship a
         # partially extracted shader or silently interpret JS escapes as GLSL.
-        if "${" in text or "\\" in text:
+        if "${" in text or "\\" in text or "`" in text:
             raise ValueError(f"{name}: use a literal GLSL string without interpolation/escapes")
         result[name] = text
     return result
+
+
+def read_specs(root):
+    """Read source specs and refuse orphan JSON left in specs without a generated home."""
+    folder = root / "wallpapers/specs"
+    paths, orphans = {}, []
+    for path in sorted(folder.glob("*.json")):
+        if path.stem in LEGACY:
+            continue
+        spec = json.loads(path.read_text())
+        problem = None
+        if "scene" in spec:
+            problem = f"scene {spec['scene']!r} is not generated by this script"
+        elif isinstance(spec.get("shader"), str):
+            shader = spec["shader"]
+            if shader not in ("media",) and not re.search(r"\bcell\s*\(", shader) and not (folder / shader).is_file():
+                problem = f"shader file {shader!r} is missing"
+        if spec.get("media") and not (folder / spec["media"]).is_file():
+            problem = f"media file {spec['media']!r} is missing"
+        if problem:
+            orphans.append(f"wallpapers/specs/{path.name} ({problem})")
+        paths[path.name] = spec
+    if orphans:
+        raise ValueError("Orphan specs in wallpapers/specs: " + "; ".join(orphans))
+    return paths
 
 
 def resources(root=ROOT):
@@ -80,8 +124,13 @@ def resources(root=ROOT):
     catalog = json.loads((root / "wallpapers/lib/looks.json").read_text())
     tables = {"SHAPES": catalog["shapes"], "DITHERS": catalog["dithers"], "FX": list(catalog["effects"]), "INTERACTIONS": catalog["interactions"]}
     for name, values in tables.items():
-        match = re.search(r"\bconst " + name + r" = (\[.*?\]);", source)
-        if not match or [v for v in ast.literal_eval(match[1]) if v] != values:
+        raw = one_match(r"^[ \t]*const\s+" + name + r"\s*=\s*(\[.*?\]);[ \t]*$", source,
+                        name + " table", re.S | re.M)
+        try:
+            parsed = ast.literal_eval(raw)
+        except (SyntaxError, ValueError) as error:
+            raise ValueError(f"{name}: table is not a literal list: {error}")
+        if [v for v in parsed if v] != values:
             raise ValueError(f"{name}: web renderer indices must match looks.json order")
     parts = shaders(source)
     header = "// Generated by tools/generate_runtime.py; edit wallpapers/lib/asciipaper.js.\n#pragma once\n"
@@ -94,7 +143,7 @@ def resources(root=ROOT):
     outputs = {"native/shaders.h": header, "native/look_names.h": names}
     outputs.update(legacy_resources(root))
     entries = []
-    paths = {p.name: json.loads(p.read_text()) for p in (root / "wallpapers/specs").glob("*.json") if p.stem not in LEGACY}
+    paths = read_specs(root)
     paths.update({n + '.json': json.loads(outputs['wallpapers/specs/' + n + '.json']) for n in LEGACY})
     for file, spec in sorted(paths.items()):
         path = Path(file)
@@ -108,19 +157,47 @@ def resources(root=ROOT):
     return outputs
 
 
+def write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            handle.write(text)
+            temporary = Path(handle.name)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    stale = []
-    for name, text in resources().items():
+    wanted = resources()
+    stale, unreadable = [], []
+    for name, text in wanted.items():
         path = ROOT / name
-        if path.exists() and path.read_text() == text:
-            continue
+        if path.exists():
+            try:
+                current = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                if args.check:
+                    unreadable.append(f"{name} ({error.__class__.__name__})")
+                    continue
+                current = None
+            if current == text:
+                continue
         stale.append(name)
         if not args.check:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+            write_atomic(path, text)
+    if unreadable:
+        parser.exit(1, "Unreadable runtime resources: " + ", ".join(unreadable) + "\n")
     if args.check and stale:
         parser.exit(1, "Stale runtime resources: " + ", ".join(stale) + "\nRun python3 tools/generate_runtime.py\n")
     print("Runtime resources current" if args.check else f"Generated {len(stale)} runtime resources")
