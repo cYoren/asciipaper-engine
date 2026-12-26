@@ -340,9 +340,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
 
       // Glyphs are rasterized at the exact cell size in device pixels, as asciify.org does.
       const cw = canvas.width / cols, ch = canvas.height / rows;
-      // An atlas holds every frame of its animation in one still picture (`aframes` of them), so it is read once. Reading
-    // 8 MB of pixels back on every frame took half a processor core. A GIF or a clip does change, and is read each time.
-    const atlas = s.uniforms?.aframes && el instanceof HTMLImageElement;
+      const atlas = document.createElement('canvas'), ax = atlas.getContext('2d');
       atlas.width = tile * atlasCols; atlas.height = atlasRow * Math.ceil(chars.length / atlasCols);
       const cjk = chars.some(c => /[\u2e80-\u9fff\uff65-\uff9f]/u.test(c));
       ax.font = `${cfg.weight || 400} ${.9 * Math.min(cw / (cjk ? 1 : .55), ch)}px ${cfg.font}`;
@@ -426,7 +424,9 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
     if (el && 'playbackRate' in el) { el.playbackRate = uniforms.speed || 1; el.play?.().catch(() => {}); }
     live.media = el;
     let frame = null, placeholder = false, sent = false;
-    const atlas = s.frameWidth && el instanceof HTMLImageElement;   // a 1:1 atlas never changes: reading 8 MB of pixels back every frame would only burn battery
+    // One still picture can hold every frame of an animation (`aframes` of them), so it is read once. Reading 8 MB of
+    // pixels back on every frame took half a processor core. A GIF or a clip does change, and is read each time.
+    const still = s.uniforms?.aframes && el instanceof HTMLImageElement;
     return ascii(Object.assign(config, {
       update(scene) {
         Object.assign(scene.uniforms, uniforms);
@@ -447,7 +447,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         frame.drawImage(el, 0, 0, width, height);
         scene.texture('media', width, height, new Uint8Array(frame.getImageData(0, 0, width, height).data.buffer));
         scene.uniforms.mediaSize = [width, height];
-        if (atlas) { sent = true; frame = null; }
+        if (still) { sent = true; frame = null; }
       },
     }));
   }
