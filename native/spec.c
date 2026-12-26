@@ -37,7 +37,7 @@ struct spec {
     float fps;
     const struct preset *legacy;
 };
-static struct spec *current;
+static struct spec *current, *retired;
 
 static char *read_file(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -270,18 +270,25 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
     return &s->preset;
 }
 
-// ponytail: the previous spec is kept (not freed) after a reload; a few KB per edit.
+void spec_free(const struct preset *preset) {
+    struct spec *s = (struct spec *)preset;
+    if (!s) return;
+    if (s->still) free(s->still);
+    if (s->mapped) munmap((void *)(s->frames - 20), s->mapped);
+    free((char *)s->preset.glsl);
+    free((char *)s->preset.charset);
+    free((char *)s->preset.font);
+    free((char *)s->preset.background);
+    free(s);
+}
+
+// The host destroys each monitor's scene state right after use_preset switches. Keep the previous
+// spec descriptor alive one switch longer so preset_destroy can still read its function pointers,
+// then free it on the next reload.
 void spec_use(const struct preset *preset) {
-    // Every edit reloads the spec. The buffers belong to the spec that stopped being current, and
-    // nothing else reads them once the switch has happened (spec_update copies them into a texture).
-    static struct spec *previous;
-    if (previous && previous != (struct spec *)preset) {
-        if (previous->still) free(previous->still);
-        if (previous->mapped) munmap((void *)(previous->frames - 20), previous->mapped);
-        previous->still = NULL;
-        previous->mapped = 0;
-        free(previous);
-    }
-    previous = (struct spec *)preset;
-    current = (struct spec *)preset;
+    struct spec *next = (struct spec *)preset;
+    if (retired == next) retired = NULL;
+    else if (retired) { spec_free(&retired->preset); retired = NULL; }
+    if (current && current != next) retired = current;
+    current = next;
 }

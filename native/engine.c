@@ -89,6 +89,9 @@ static float background[3];
 static const char *spec_path, *lib_dir = ".";
 static char spec_shader[4096];   // the spec's shader file, when it has one
 static const struct preset *pending;   // a reloaded spec waiting for a GL context to compile in
+static char pending_shader[4096];      // its shader path, committed only when it compiles
+static int inotify_fd = -1, spec_wd = -1, shader_wd = -1, engine_wd = -1, engine_parent_wd = -1;
+static char shader_dir_path[4096];
 static const char *snapshot;           // render once to this PNG instead of running
 static const char *text_out;           // write the frame as plain text to this file
 
@@ -171,6 +174,21 @@ static int glyph_count(const struct preset *p) {
 }
 
 static uint8_t hex(const char *s) { char b[3] = {s[0], s[1], 0}; return strtol(b, NULL, 16); }
+
+// Follow the shader when a reload moves it to another directory.
+static void watch_shader_dir(void) {
+    if (inotify_fd < 0 || !*spec_shader) return;
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", spec_shader);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
+    if (!*dir) snprintf(dir, sizeof dir, "/");
+    if (shader_wd >= 0 && !strcmp(dir, shader_dir_path)) return;
+    if (shader_wd >= 0 && shader_wd != spec_wd && shader_wd != engine_wd && shader_wd != engine_parent_wd)
+        inotify_rm_watch(inotify_fd, shader_wd);
+    snprintf(shader_dir_path, sizeof shader_dir_path, "%s", dir);
+    shader_wd = inotify_add_watch(inotify_fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
+}
 
 // Make `p` the preset being drawn: compile its cell program. Keeps the current one if it fails.
 static int use_preset(const struct preset *p) {
@@ -302,12 +320,16 @@ static void setup(struct output *o) {
         const struct preset *old = P;
         pending = NULL;
         if (use_preset(next)) {
+            if (spec_path) snprintf(spec_shader, sizeof spec_shader, "%s", pending_shader);
+            watch_shader_dir();
             struct output *each;
             wl_list_for_each(each, &outputs, link) {
                 preset_destroy(old, &each->scene);
                 each->ntextures = 0;   // ponytail: the old textures leak on reload
                 each->dirty = 1;
             }
+        } else {
+            spec_free(next);
         }
     }
     struct scene *s = &o->scene;
@@ -798,14 +820,14 @@ int main(int argc, char **argv) {
 
     int timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC), rate = 0;
     int watch = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    inotify_add_watch(watch, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
-    char spec_dir[4096] = "", shader_dir[4096] = "";
+    inotify_fd = watch;
+    engine_wd = inotify_add_watch(watch, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
     if (spec_path) {   // edits to the spec or its shader file show up live
+        char spec_dir[4096] = "";
         snprintf(spec_dir, sizeof spec_dir, "%s", spec_path);
         *(strrchr(spec_dir, '/') ? strrchr(spec_dir, '/') : spec_dir) = 0;
-        inotify_add_watch(watch, *spec_dir ? spec_dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO);
-        snprintf(shader_dir, sizeof shader_dir, "%s", spec_shader);
-        if (strrchr(shader_dir, '/')) { *strrchr(shader_dir, '/') = 0; inotify_add_watch(watch, shader_dir, IN_CLOSE_WRITE | IN_MOVED_TO); }
+        spec_wd = inotify_add_watch(watch, *spec_dir ? spec_dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO);
+        watch_shader_dir();
     }
     struct pollfd fds[4] = {{wl_display_get_fd(display), POLLIN}, {timer, POLLIN}, {watch, POLLIN}, {0, POLLIN}};
     for (;;) {
@@ -829,19 +851,25 @@ int main(int argc, char **argv) {
             char events[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
             ssize_t n = read(watch, events, sizeof events);
             int options_changed = 0, spec_changed = 0;
+            const char *spec_name = spec_path ? (strrchr(spec_path, '/') ? strrchr(spec_path, '/') + 1 : spec_path) : NULL;
+            const char *shader_name = strrchr(spec_shader, '/') ? strrchr(spec_shader, '/') + 1 : NULL;
             for (char *e = events; n > 0 && e < events + n; e += sizeof(struct inotify_event) + ((struct inotify_event *)e)->len) {
-                const char *name = ((struct inotify_event *)e)->len ? ((struct inotify_event *)e)->name : "";
-                if (!strcmp(name, "engine.json")) options_changed = 1;
-                const char *spec_name = spec_path ? (strrchr(spec_path, '/') ? strrchr(spec_path, '/') + 1 : spec_path) : NULL;
-                const char *shader_name = strrchr(spec_shader, '/') ? strrchr(spec_shader, '/') + 1 : NULL;
-                if ((spec_name && !strcmp(name, spec_name)) || (shader_name && !strcmp(name, shader_name))) spec_changed = 1;
+                struct inotify_event *ev = (struct inotify_event *)e;
+                const char *name = ev->len ? ev->name : "";
+                if (ev->mask & IN_Q_OVERFLOW) { options_changed = spec_changed = 1; continue; }
+                if (ev->wd == engine_wd && !strcmp(name, "engine.json")) options_changed = 1;
+                if (spec_name && ev->wd == spec_wd && !strcmp(name, spec_name)) spec_changed = 1;
+                if (shader_name && ev->wd == shader_wd && !strcmp(name, shader_name)) spec_changed = 1;
             }
             if (options_changed && load_options())
                 wl_list_for_each(o, &outputs, link) o->dirty = 1;   // quality changed: new buffer size
-            if (spec_changed) {
-                const struct preset *next = spec_load(spec_path, lib_dir, spec_shader, sizeof spec_shader);
+            if (spec_changed && spec_path) {
+                char next_shader[4096] = "";
+                const struct preset *next = spec_load(spec_path, lib_dir, next_shader, sizeof next_shader);
                 if (next) {
+                    if (pending) spec_free(pending);
                     pending = next;
+                    snprintf(pending_shader, sizeof pending_shader, "%s", next_shader);
                     wl_list_for_each(o, &outputs, link) o->dirty = 1;   // setup() compiles it
                 }
             }
