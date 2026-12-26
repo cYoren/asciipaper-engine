@@ -27,7 +27,8 @@ def png(width, height, r, g, b):
 
 
 def frames(width, height, count, fps_ms, rgb):
-    return b"APF1" + struct.pack("<4I", width, height, count, fps_ms) + rgb * (width * height * count)
+    assert len(rgb) == width * height * 3
+    return b"APF1" + struct.pack("<4I", width, height, count, fps_ms) + rgb * count
 
 
 def set_mtime(path, when):
@@ -119,6 +120,30 @@ class MediaIntegrityTest(unittest.TestCase):
         done, _ = self.render()
         self.assertNotEqual(done.returncode, 0, "oversized frame dimensions were accepted")
         self.assertIn("not an asciipaper frames file", done.stderr)
+
+    def test_truncated_frame_cache_does_not_sigbus(self):
+        if not (shutil.which("cc") and shutil.which("pkg-config")):
+            self.skipTest("needs cc and pkg-config")
+        flags = subprocess.run(["pkg-config", "--cflags", "--libs", "cairo"], capture_output=True, text=True)
+        if flags.returncode:
+            self.skipTest("pkg-config has no cairo")
+        media = self.dir / "clip.mp4"
+        media.write_bytes(b"video")
+        cache = self.dir / "clip.mp4.frames"
+        cache.write_bytes(frames(64, 64, 1, 1000, bytes([37]) * (64 * 64 * 3)))
+        set_mtime(cache, time.time() + 100)
+        self.write_spec("clip.mp4")
+        binary = self.dir / "media_truncate"
+        command = ["cc", "-g", "-O1", "-I", str(ROOT / "native"), "-o", str(binary),
+                   str(ROOT / "tests/media_truncate.c"), str(ROOT / "native/spec.c"),
+                   str(ROOT / "native/presets.c"), str(ROOT / "native/json.c"),
+                   *flags.stdout.split(), "-lm"]
+        build = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([str(binary), str(self.spec), str(LIB), str(cache)],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PASS", run.stdout)
 
 
 if __name__ == "__main__":
