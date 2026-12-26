@@ -3,12 +3,15 @@
 Run: python3 -m unittest discover -s tests -v      (skipped when ffmpeg is not installed)
 """
 import json
+import os
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +79,97 @@ class ImportMediaTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("unknown charset", failed.stderr)
+
+    def test_bad_numbers_are_refused_before_copying_anything(self):
+        picture = self.make("still.png", "-i", "testsrc2=s=320x240:d=1", "-frames:v", "1")
+        for args in (["--cell", "0"], ["--aspect", "0"], ["--frame-width", "1"],
+                     ["--max-frames", "0"], ["--fps", "-1"]):
+            out = self.tmp / ("out-" + args[0].lstrip("-"))
+            with self.subTest(args=args):
+                failed = subprocess.run([sys.executable, str(TOOL), str(picture), "-o", str(out), *args],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertFalse(out.exists(), "validation must happen before creating or copying output")
+
+    def test_a_name_cannot_write_outside_the_output_directory(self):
+        picture = self.make("still.png", "-i", "testsrc2=s=320x240:d=1", "-frames:v", "1")
+        out = self.tmp / "out"
+        done = subprocess.run([sys.executable, str(TOOL), str(picture), "-o", str(out), "--name", "../escaped"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((self.tmp / "escaped.json").exists())
+        self.assertTrue((out / "escaped.json").is_file())
+        self.assertTrue((out / "escaped.png").is_file())
+        self.assertTrue((out / "escaped.png.frames").is_file())
+
+    def test_a_failed_port_leaves_old_outputs_untouched_and_no_temp_dirs(self):
+        out = self.tmp / "out"
+        out.mkdir()
+        old = {"broken.json": "old spec", "broken.png": "old media", "broken.png.frames": "old frames"}
+        for name, text in old.items():
+            (out / name).write_text(text)
+        broken = self.tmp / "broken.png"
+        broken.write_bytes(b"not a picture")
+        failed = subprocess.run([sys.executable, str(TOOL), str(broken), "-o", str(out)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        for name, text in old.items():
+            self.assertEqual((out / name).read_text(), text)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(old))
+        self.assertEqual(list(out.glob(".asciipaper-import-*")), [])
+
+    def test_download_allows_only_http_and_cleans_its_temporary_directory(self):
+        picture = self.make("still.png", "-i", "testsrc2=s=320x240:d=1", "-frames:v", "1")
+        payload = picture.read_bytes()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "file:///etc/passwd")
+                    self.end_headers()
+                elif self.path == "/big":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(10 ** 12))
+                    self.end_headers()
+                elif self.path == "/still.png":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        scratch = self.tmp / "download-temp"
+        scratch.mkdir()
+        env = {**os.environ, "TMPDIR": str(scratch)}
+
+        redirect = subprocess.run([sys.executable, str(TOOL), base + "/redirect", "-o", str(self.tmp / "o1")],
+                                  capture_output=True, text=True, env=env)
+        self.assertNotEqual(redirect.returncode, 0)
+        self.assertIn("http", redirect.stderr)
+        self.assertEqual(list(scratch.iterdir()), [], "failed download must remove its temporary directory")
+
+        big = subprocess.run([sys.executable, str(TOOL), base + "/big", "-o", str(self.tmp / "o2")],
+                             capture_output=True, text=True, env=env)
+        self.assertNotEqual(big.returncode, 0)
+        self.assertIn("larger", big.stderr)
+        self.assertEqual(list(scratch.iterdir()), [])
+
+        ok = subprocess.run([sys.executable, str(TOOL), base + "/still.png", "-o", str(self.tmp / "o3")],
+                            capture_output=True, text=True, env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(list(scratch.iterdir()), [], "successful download must remove its temporary directory")
 
 
 if __name__ == "__main__":
