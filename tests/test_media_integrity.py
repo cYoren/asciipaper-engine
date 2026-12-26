@@ -74,7 +74,7 @@ class MediaIntegrityTest(unittest.TestCase):
         set_mtime(self.dir / "still.png", time.time())
         done, second = self.render("second.png")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("stale", done.stderr)
+        self.assertIn("older than its media", done.stderr)
         self.assertNotEqual(first, second, "the engine played the stale cached clip")
         (self.dir / "still.png.frames").unlink()
         _, fresh = self.render("fresh.png")
@@ -86,17 +86,17 @@ class MediaIntegrityTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, "missing media exited 0")
         self.assertIn("no frames for", done.stderr)
 
-    def test_replaced_video_with_stale_frames_fails(self):
-        (self.dir / "clip.mp4").write_bytes(b"old video")
+    def test_clip_older_than_its_media_still_plays_and_says_so(self):
+        # Copying or restoring a library changes file dates; that must not take a wallpaper away.
+        (self.dir / "clip.mp4").write_bytes(b"video")
         cache = self.dir / "clip.mp4.frames"
         cache.write_bytes(frames(8, 8, 1, 1000, bytes(8 * 8 * 3)))
         set_mtime(cache, time.time() - 100)
-        (self.dir / "clip.mp4").write_bytes(b"new video")
-        set_mtime(self.dir / "clip.mp4", time.time())
         self.write_spec("clip.mp4")
-        done, _ = self.render()
-        self.assertNotEqual(done.returncode, 0, "stale video cache still played")
-        self.assertIn("stale", done.stderr)
+        done, picture = self.render()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(picture)
+        self.assertIn("older than its media", done.stderr)
 
     def test_zero_fps_clip_cache_is_rejected(self):
         media = self.dir / "clip.mp4"
@@ -130,7 +130,7 @@ class MediaIntegrityTest(unittest.TestCase):
         media = self.dir / "clip.mp4"
         media.write_bytes(b"video")
         cache = self.dir / "clip.mp4.frames"
-        cache.write_bytes(frames(64, 64, 1, 1000, bytes([37]) * (64 * 64 * 3)))
+        cache.write_bytes(frames(64, 64, 4, 1000, bytes([37]) * (64 * 64 * 3)))
         set_mtime(cache, time.time() + 100)
         self.write_spec("clip.mp4")
         binary = self.dir / "media_truncate"

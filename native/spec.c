@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cairo.h>
@@ -32,7 +34,8 @@ struct spec {
     int nuniforms;
     const uint8_t *frames;   // after the 20-byte header, or a still decoded below
     uint8_t *still;          // a PNG read here, owned by this spec
-    uint8_t *cache;          // a .frames file copied into memory, owned by this spec
+    size_t mapped;           // bytes of a .frames file mapped at frames - 20
+    int fd;                  // that file, kept open to notice when it shrinks
     int fw, fh, fcount;
     float fps;
     const struct preset *legacy;
@@ -130,48 +133,39 @@ static float uniform(const struct spec *s, const char *name, float fallback) {
 }
 
 // frames file: "APF1", then little-endian u32 width, height, count, fps x 1000; then RGB frames.
-static int map_frames(struct spec *s, const char *path, const char *media_path) {
-    struct stat st, media;
-    if (stat(media_path, &media) == 0 && stat(path, &st) == 0 &&
-        (media.st_mtim.tv_sec > st.st_mtim.tv_sec ||
-         (media.st_mtim.tv_sec == st.st_mtim.tv_sec && media.st_mtim.tv_nsec > st.st_mtim.tv_nsec))) {
-        fprintf(stderr, "asciipaper-engine: %s is stale (older than %s); ignoring it\n", path, media_path);
+static int map_frames(struct spec *s, const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0 || st.st_size < 20) {
+        if (fd >= 0) close(fd);
         return 0;
     }
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    if (fstat(fileno(f), &st) < 0 || st.st_size < 20 || (uintmax_t)st.st_size > SIZE_MAX) {
-        fclose(f);
-        return 0;
-    }
-    uint8_t head[20];
-    if (fread(head, 1, sizeof head, f) != sizeof head) {
-        fclose(f);
-        return 0;
-    }
+    // Mapped, not read: a long clip is hundreds of megabytes and only one frame is needed at a time.
+    const uint8_t *m = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return 0; }
     uint32_t h[4];
-    memcpy(h, head + 4, sizeof h);
+    memcpy(h, m + 4, sizeof h);
     // Divide rather than multiply the file size: a crafted header must not wrap the arithmetic.
-    size_t frame_bytes = h[0] <= INT_MAX && h[1] <= INT_MAX && h[1] && (size_t)h[0] <= SIZE_MAX / 3 / h[1]
+    size_t frame_bytes = h[0] <= INT_MAX && h[1] && h[1] <= INT_MAX && (size_t)h[0] <= SIZE_MAX / 3 / h[1]
                              ? (size_t)h[0] * h[1] * 3 : 0;
-    if (memcmp(head, "APF1", 4) || !h[0] || !h[1] || !h[2] || !frame_bytes || (h[2] > 1 && !h[3]) ||
+    if (memcmp(m, "APF1", 4) || !frame_bytes || !h[2] || h[2] > INT_MAX || (h[2] > 1 && !h[3]) ||
         (size_t)(st.st_size - 20) / frame_bytes < h[2]) {
         fprintf(stderr, "asciipaper-engine: %s is not an asciipaper frames file\n", path);
-        fclose(f);
+        munmap((void *)m, st.st_size);
+        close(fd);
         return 0;
     }
-    // Copy instead of mmap: truncating or replacing the file while it plays must not SIGBUS.
-    uint8_t *m = malloc(st.st_size);
-    if (!m || fseek(f, 0, SEEK_SET) != 0 || fread(m, 1, st.st_size, f) != (size_t)st.st_size) {
-        fprintf(stderr, "asciipaper-engine: can't read %s\n", path);
-        free(m);
-        fclose(f);
-        return 0;
-    }
-    fclose(f);
-    s->frames = m + 20; s->cache = m;
+    s->frames = m + 20; s->mapped = st.st_size; s->fd = fd;
     s->fw = h[0]; s->fh = h[1]; s->fcount = h[2]; s->fps = h[3] / 1000.f;
     return 1;
+}
+
+// Is the cache older than the picture or clip it was made from?
+static int stale(const char *cache, const char *media) {
+    struct stat c, m;
+    if (stat(cache, &c) < 0 || stat(media, &m) < 0) return 0;
+    return m.st_mtim.tv_sec != c.st_mtim.tv_sec ? m.st_mtim.tv_sec > c.st_mtim.tv_sec
+                                                : m.st_mtim.tv_nsec > c.st_mtim.tv_nsec;
 }
 
 // A still picture needs no frame cache: cairo reads PNG, and a spec that points at one plays as a
@@ -231,6 +225,8 @@ static void spec_update(struct scene *scene, float dt) {
     if (frame < 0) frame += s->fcount;
     long *shown = scene->state ? scene->state : (scene->state = calloc(1, sizeof(long)));
     if (*shown == frame + 1) return;   // this monitor already has it (0 = nothing yet)
+    struct stat st;   // a cache being rewritten in place: keep the last frame, reading past its end would be fatal
+    if (s->mapped && (fstat(s->fd, &st) < 0 || (size_t)st.st_size < s->mapped)) return;
     *shown = frame + 1;
     scene_texture(scene, "media", s->fw, s->fh, 3, s->frames + (size_t)frame * s->fw * s->fh * 3);
 }
@@ -355,7 +351,11 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
         if (media[0] == '/') snprintf(media_path, sizeof media_path, "%s", media);
         else snprintf(media_path, sizeof media_path, "%s/%s", dir, media);
         snprintf(file, sizeof file, "%s.frames", media_path);
-        if (!map_frames(s, file, media_path) && !load_still(s, media_path)) {   // a PNG plays as it is
+        size_t length = strlen(media_path);
+        int old = stale(file, media_path), png = length > 4 && !strcasecmp(media_path + length - 4, ".png");
+        if (old)   // copying or restoring a library also shuffles dates, so an old clip still plays
+            fprintf(stderr, "asciipaper-engine: %s is older than its media%s\n", file, png ? "; reading the picture instead" : "");
+        if (!(old && png && load_still(s, media_path)) && !map_frames(s, file) && !load_still(s, media_path)) {   // a PNG plays as it is
             json_free(j); free(copy);
             spec_free(&s->preset);
             return NULL;
@@ -369,7 +369,7 @@ void spec_free(const struct preset *preset) {
     struct spec *s = (struct spec *)preset;
     if (!s) return;
     if (s->still) free(s->still);
-    if (s->cache) free(s->cache);
+    if (s->mapped) { munmap((void *)(s->frames - 20), s->mapped); close(s->fd); }
     free((char *)s->preset.glsl);
     free((char *)s->preset.charset);
     free((char *)s->preset.font);

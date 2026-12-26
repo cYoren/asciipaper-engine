@@ -1026,8 +1026,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (wl_list_empty(&outputs)) {
-        fprintf(stderr, "asciipaper-engine: no usable Wayland outputs (need wl_output version 3 or newer)\n");
-        return 1;
+        // Not an error: the lid may be closed, or the monitor asleep. One that appears later gets its wallpaper.
+        fprintf(stderr, "asciipaper-engine: no usable Wayland outputs yet (need wl_output version 3 or newer); waiting for one\n");
     }
     egl_display = eglGetDisplay((EGLNativeDisplayType)display);
     EGLint count;
@@ -1060,7 +1060,17 @@ int main(int argc, char **argv) {
         // Outputs that were just configured (or changed size or scale) draw right away.
         double now = now_seconds();
         wl_list_for_each_safe(o, tmp, &outputs, link)
-            if (o->configured && o->dirty && !o->failed) { setup(o); if (!o->failed) draw(o, now); }
+            if (o->configured && o->dirty) {   // a new size or spec is also a new chance for a monitor that failed
+                o->dirty = o->failed = 0;
+                setup(o);
+                if (!o->failed) draw(o, now);
+            }
+        int working = 0, broken = 0;
+        wl_list_for_each(o, &outputs, link) { if (o->failed) broken = 1; else working = 1; }
+        if (broken && !working) {   // the graphics driver was reset: only a fresh start brings the picture back
+            fprintf(stderr, "asciipaper-engine: every monitor failed; stopping so the service can start again\n");
+            return 1;
+        }
         int want = 0;   // 0 disarms the timer: nothing to draw, so don't wake up at all
         wl_list_for_each(o, &outputs, link)
             if (o->configured && !o->paused && !o->failed && !o->frame_pending)

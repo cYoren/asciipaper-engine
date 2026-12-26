@@ -1,5 +1,5 @@
-// Load a media spec, truncate its .frames file underneath it, then draw: copying the cache
-// into memory must keep this alive instead of delivering SIGBUS.
+// Load a media spec, truncate its mapped .frames file underneath it, then draw: the engine must
+// notice and keep its last frame instead of dying of SIGBUS.
 #include "engine.h"
 #include "spec.h"
 #include <stdio.h>
@@ -25,9 +25,12 @@ int main(int argc, char **argv) {
     if (!p) return 2;
     spec_use(p);
     struct scene scene = {.time = 1, .cols = 64, .rows = 64};
+    p->update(&scene, 0.1);
+    if (!sink) return 1;   // the first frame was read
     if (truncate(argv[3], 0) != 0) return 2;
-    if (p->update) p->update(&scene, 0.1);
-    if (!sink) return 1;
+    scene.time = 2.5;
+    p->update(&scene, 0.1);
+    spec_free(p);
     puts("PASS truncated frame cache did not SIGBUS");
     return 0;
 }
