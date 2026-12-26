@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <errno.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -673,8 +674,12 @@ static int dump_text(struct output *o, const char *path) {
             n++;
         }
     }
-    FILE *f = fopen(path, "wb");
+    char temp[4096];
+    int fd = -1;
+    if (snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", path) < (int)sizeof temp) fd = mkstemp(temp);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
     if (!f) {
+        if (fd >= 0) { close(fd); unlink(temp); }
         fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
         free(pixels);
         return 1;
@@ -690,8 +695,9 @@ static int dump_text(struct output *o, const char *path) {
         if (ok && row > 0) ok = fputc('\n', f) != EOF;
     }
     if (fclose(f) != 0) ok = 0;
+    if (ok && rename(temp, path) != 0) ok = 0;
+    if (!ok) { unlink(temp); fprintf(stderr, "asciipaper-engine: can't write %s\n", path); }
     free(pixels);
-    if (!ok) fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
     return ok ? 0 : 1;
 }
 
@@ -716,6 +722,7 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
     setup(o);
     uint8_t *rgba = malloc((size_t)o->buf_w * o->buf_h * 4), *row = malloc((size_t)o->buf_w * 4);
     if (record_fps > 0) {   // warm up (simulations settle), then stream frames top row first
+        signal(SIGPIPE, SIG_IGN);   // let fwrite report a closed pipe instead of killing us
         double step = 1 / record_fps, now = 0;
         for (; now < warmup; now += step) draw(o, now);
         for (int i = 0, n = fmax(1, round(seconds * record_fps)); i < n; i++, now += step) {
@@ -725,9 +732,15 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
                 uint8_t *a = rgba + (size_t)y * o->buf_w * 4, *b = rgba + (size_t)(o->buf_h - 1 - y) * o->buf_w * 4;
                 memcpy(row, a, o->buf_w * 4); memcpy(a, b, o->buf_w * 4); memcpy(b, row, o->buf_w * 4);
             }
-            if (fwrite(rgba, (size_t)o->buf_w * o->buf_h * 4, 1, stdout) != 1) return 1;   // the reader went away
+            if (fwrite(rgba, (size_t)o->buf_w * o->buf_h * 4, 1, stdout) != 1) {   // the reader went away
+                fprintf(stderr, "asciipaper-engine: can't write frame stream\n");
+                return 1;
+            }
         }
-        fflush(stdout);
+        if (fflush(stdout) != 0 || ferror(stdout)) {
+            fprintf(stderr, "asciipaper-engine: can't write frame stream\n");
+            return 1;
+        }
         return 0;
     }
     int frames = fmax(1, seconds * 30);
@@ -748,40 +761,145 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
             out[y * stride + x] = (uint32_t)p[0] << 16 | p[1] << 8 | p[2];
         }
     cairo_surface_mark_dirty(image);
-    cairo_status_t status = cairo_surface_write_to_png(image, snapshot);
+    char temp[4096];
+    int fd = -1;
+    if (snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", snapshot) < (int)sizeof temp) fd = mkstemp(temp);
+    if (fd >= 0) close(fd);
+    cairo_status_t status = fd >= 0 ? cairo_surface_write_to_png(image, temp) : CAIRO_STATUS_WRITE_ERROR;
     cairo_surface_destroy(image); free(rgba);
-    if (status != CAIRO_STATUS_SUCCESS) { fprintf(stderr, "asciipaper-engine: can't write %s\n", snapshot); return 1; }
+    if (status != CAIRO_STATUS_SUCCESS || rename(temp, snapshot) != 0) {
+        if (fd >= 0) unlink(temp);
+        fprintf(stderr, "asciipaper-engine: can't write %s\n", snapshot);
+        return 1;
+    }
     return 0;
 }
 
-static void usage(const char *argv0) {
-    fprintf(stderr, "usage: %s PRESET | --spec WALLPAPER.json [--lib DIR]\n"
-                    "       [--snapshot OUT.png|-] [--text OUT.txt] [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]\npresets:", argv0);
-    for (int i = 0; presets[i]; i++) fprintf(stderr, " %s", presets[i]->name);
-    fputc('\n', stderr);
-    exit(2);
+static void usage(const char *argv0, int code) {
+    FILE *out = code ? stderr : stdout;
+    fprintf(out, "usage: %s PRESET | --spec WALLPAPER.json [--lib DIR]\n"
+                 "       [--snapshot OUT.png|-] [--text OUT.txt] [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]\npresets:", argv0);
+    for (int i = 0; presets[i]; i++) fprintf(out, " %s", presets[i]->name);
+    fputc('\n', out);
+    exit(code);
+}
+
+static int parse_number(const char *opt, const char *text, double *out) {
+    char *end;
+    errno = 0;
+    double v = strtod(text, &end);
+    if (end == text || *end || errno == ERANGE || !isfinite(v)) {
+        fprintf(stderr, "asciipaper-engine: %s takes a finite number, got \"%s\"\n", opt, text);
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int parse_size(const char *text, int *w, int *h) {
+    char *end;
+    errno = 0;
+    long width = strtol(text, &end, 10);
+    if (end == text || *end != 'x' || errno == ERANGE) return 0;
+    const char *second = end + 1;
+    errno = 0;
+    long height = strtol(second, &end, 10);
+    if (end == second || *end || errno == ERANGE) return 0;
+    if (width < 1 || height < 1 || width > 7680 || height > 7680) return 0;
+    *w = (int)width; *h = (int)height;
+    return 1;
+}
+
+static int parse_pair(const char *opt, const char *text, float *a, float *b) {
+    double x, y;
+    char *end;
+    errno = 0;
+    x = strtod(text, &end);
+    if (end == text || *end != ',' || errno == ERANGE || !isfinite(x) || !parse_number(opt, end + 1, &y)) {
+        fprintf(stderr, "asciipaper-engine: %s takes X,Y numbers, got \"%s\"\n", opt, text);
+        return 0;
+    }
+    *a = x; *b = y;
+    return 1;
 }
 
 int main(int argc, char **argv) {
-    int snap_w = 1920, snap_h = 1080;
+    int snap_w = 1920, snap_h = 1080, headless = 0;
     double snap_seconds = 3, record_fps = 0, warmup = 0;
     float snap_x = -1, snap_y = -1;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec_path = argv[++i];
-        else if (!strcmp(argv[i], "--snapshot") && i + 1 < argc) snapshot = argv[++i];
-        else if (!strcmp(argv[i], "--text") && i + 1 < argc) text_out = argv[++i];
-        else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &snap_w, &snap_h);
-        else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) snap_seconds = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--pointer") && i + 1 < argc) sscanf(argv[++i], "%f,%f", &snap_x, &snap_y);
-        else if (!strcmp(argv[i], "--audio") && i + 1 < argc) reactive.audio = fmin(1, fmax(0, atof(argv[++i])));
-        else if (!strcmp(argv[i], "--tilt") && i + 1 < argc) sscanf(argv[++i], "%f,%f", &reactive.tilt_x, &reactive.tilt_y);
-        else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_fps = fmin(120, fmax(1, atof(argv[++i])));
-        else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = fmax(0, atof(argv[++i]));
-        else if (!strcmp(argv[i], "--lib") && i + 1 < argc) lib_dir = argv[++i];
-        else for (int k = 0; presets[k]; k++) if (!strcmp(presets[k]->name, argv[i])) P = presets[k];
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) usage(argv[0], 0);
+        else if (!strcmp(arg, "--headless")) headless = 1;
+        else if (!strcmp(arg, "--spec") || !strcmp(arg, "--snapshot") || !strcmp(arg, "--text") ||
+                 !strcmp(arg, "--size") || !strcmp(arg, "--seconds") || !strcmp(arg, "--pointer") ||
+                 !strcmp(arg, "--audio") || !strcmp(arg, "--tilt") || !strcmp(arg, "--record") ||
+                 !strcmp(arg, "--warmup") || !strcmp(arg, "--lib")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "asciipaper-engine: %s needs a value\n", arg);
+                return 2;
+            }
+            const char *val = argv[++i];
+            double number = 0;
+            if (!strcmp(arg, "--spec")) spec_path = val;
+            else if (!strcmp(arg, "--snapshot")) snapshot = val;
+            else if (!strcmp(arg, "--text")) text_out = val;
+            else if (!strcmp(arg, "--lib")) lib_dir = val;
+            else if (!strcmp(arg, "--size")) {
+                if (!parse_size(val, &snap_w, &snap_h)) {
+                    fprintf(stderr, "asciipaper-engine: --size takes WIDTHxHEIGHT up to 7680x7680, got \"%s\"\n", val);
+                    return 2;
+                }
+            } else if (!strcmp(arg, "--seconds")) {
+                if (!parse_number(arg, val, &number) || number < 0) { if (number < 0) fprintf(stderr, "asciipaper-engine: --seconds cannot be negative\n"); return 2; }
+                snap_seconds = number;
+            } else if (!strcmp(arg, "--pointer")) {
+                if (!parse_pair(arg, val, &snap_x, &snap_y)) return 2;
+                if (snap_x < 0 || snap_x > 1 || snap_y < 0 || snap_y > 1) {
+                    fprintf(stderr, "asciipaper-engine: --pointer X,Y must be in 0..1, got \"%s\"\n", val);
+                    return 2;
+                }
+            } else if (!strcmp(arg, "--audio")) {
+                if (!parse_number(arg, val, &number)) return 2;
+                reactive.audio = fmin(1, fmax(0, number));
+            } else if (!strcmp(arg, "--tilt")) {
+                if (!parse_pair(arg, val, &reactive.tilt_x, &reactive.tilt_y)) return 2;
+                reactive.tilt_x = fmin(2, fmax(-2, reactive.tilt_x));
+                reactive.tilt_y = fmin(2, fmax(-2, reactive.tilt_y));
+            } else if (!strcmp(arg, "--record")) {
+                if (!parse_number(arg, val, &number) || number <= 0) { if (number <= 0) fprintf(stderr, "asciipaper-engine: --record takes a positive FPS\n"); return 2; }
+                record_fps = fmin(120, number);
+            } else if (!strcmp(arg, "--warmup")) {
+                if (!parse_number(arg, val, &number) || number < 0) { if (number < 0) fprintf(stderr, "asciipaper-engine: --warmup cannot be negative\n"); return 2; }
+                warmup = number;
+            }
+        } else if (arg[0] == '-') {
+            fprintf(stderr, "asciipaper-engine: unknown option %s\n", arg);
+            return 2;
+        } else {
+            int found = 0;
+            for (int k = 0; presets[k]; k++) if (!strcmp(presets[k]->name, arg)) { P = presets[k]; found = 1; break; }
+            if (!found) {
+                fprintf(stderr, "asciipaper-engine: unknown preset %s\n", arg);
+                return 2;
+            }
+        }
+    }
+    if (record_fps > 0) {
+        if (text_out) { fprintf(stderr, "asciipaper-engine: --record cannot be combined with --text\n"); return 2; }
+        if (snapshot && strcmp(snapshot, "-")) { fprintf(stderr, "asciipaper-engine: --record writes raw frames to stdout and cannot write --snapshot %s\n", snapshot); return 2; }
+        if (!snapshot) snapshot = "-";
+    }
+    if (snapshot && !strcmp(snapshot, "-") && record_fps <= 0) {
+        fprintf(stderr, "asciipaper-engine: --snapshot - needs --record FPS\n");
+        return 2;
+    }
+    if (headless && !snapshot && !text_out) {
+        fprintf(stderr, "asciipaper-engine: --headless needs --snapshot, --text or --record\n");
+        return 2;
     }
     if (spec_path && !(P = spec_load(spec_path, lib_dir, spec_shader, sizeof spec_shader))) return 1;
-    if (!P) usage(argv[0]);
+    if (!P) usage(argv[0], 2);
     prctl(PR_SET_PDEATHSIG, SIGTERM);   // leave with the launcher
     const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
     char dir[4000];
@@ -791,8 +909,12 @@ int main(int argc, char **argv) {
 
     wl_list_init(&outputs);
     if (snapshot || text_out) {
+        // Exports are deterministic regardless of the user's live engine.json settings.
         options.quality = 1;
-        return take_snapshot(fmax(16, snap_w), fmax(16, snap_h), snap_seconds, snap_x, snap_y, record_fps, warmup);
+        options.speed = 1;
+        options.pointer = 1;
+        options.clicks = 0;
+        return take_snapshot(snap_w, snap_h, snap_seconds, snap_x, snap_y, record_fps, warmup);
     }
     display = wl_display_connect(NULL);
     if (!display) { fprintf(stderr, "asciipaper-engine: no Wayland display\n"); return 1; }
