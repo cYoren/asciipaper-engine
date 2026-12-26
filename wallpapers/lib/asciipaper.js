@@ -447,7 +447,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         frame.drawImage(el, 0, 0, width, height);
         scene.texture('media', width, height, new Uint8Array(frame.getImageData(0, 0, width, height).data.buffer));
         scene.uniforms.mediaSize = [width, height];
-        if (still) { sent = true; frame = null; }
+        if (still && el.complete) { sent = true; frame = null; }   // complete: not while it is still arriving
       },
     }));
   }
