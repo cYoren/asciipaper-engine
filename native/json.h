@@ -9,6 +9,7 @@ struct json {
 };
 
 struct json *json_parse(const char *text);   // NULL if not valid JSON
+const char *json_error(void);                // why the last parse failed, e.g. "line 1 column 8: expected ':'"
 void json_free(struct json *);
 struct json *json_get(const struct json *object, const char *key);
 double json_number(const struct json *object, const char *key, double fallback);

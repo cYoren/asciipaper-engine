@@ -5,3 +5,5 @@
 const struct preset *spec_load(const char *path, const char *lib, char *shader_file, size_t shader_file_size);
 // Make a loaded spec the one being drawn (after its shader compiled).
 void spec_use(const struct preset *);
+// Free a loaded spec that was never made current, for example after its shader failed to compile.
+void spec_free(const struct preset *);
