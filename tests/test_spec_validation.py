@@ -41,13 +41,14 @@ class SpecValidationTest(unittest.TestCase):
         return done, (out.read_bytes() if out.exists() else b"")
 
     def test_malformed_json_is_rejected_with_a_named_problem(self):
+        good = '{"shader": "%s"}' % SHADER
         cases = {
-            "truncated": '{"shader": "vec4 cell(vec2 uv){return vec4(0.0);}"',
-            "missing_comma": '{"shader": "x", "cell": 8 "aspect": 0.5}',
-            "missing_colon": '{"shader" "x"}',
-            "unterminated_string": '{"shader": "x}',
-            "bad_escape": '{"shader": "a\\q"}',
-            "trailing": '{"shader": "x"} trailing',
+            "truncated": good[:-1],
+            "missing_comma": '{"shader": "%s", "cell": 8 "aspect": 0.5}' % SHADER,
+            "missing_colon": '{"shader" "%s"}' % SHADER,
+            "unterminated_string": '{"shader": "%s}' % SHADER,
+            "bad_escape": '{"shader": "// \\q\\n%s"}' % SHADER,
+            "trailing": good + " trailing",
             "empty": "",
         }
         for name, text in cases.items():
@@ -61,7 +62,7 @@ class SpecValidationTest(unittest.TestCase):
     def test_non_json_numbers_are_rejected(self):
         for number in ("nan", "Infinity", "+1", ".5", "0x10", "1e999"):
             with self.subTest(number=number):
-                spec = self.write_spec("num.json", '{"shader": "x", "cell": %s}' % number)
+                spec = self.write_spec("num.json", '{"shader": "%s", "cell": %s}' % (SHADER, number))
                 done, _ = self.render(spec)
                 self.assertNotEqual(done.returncode, 0, f"number {number} accepted")
                 self.assertTrue(done.stderr.strip())
