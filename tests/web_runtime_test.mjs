@@ -35,7 +35,8 @@ const specs = {
   '/specs/media-a.json': {title:'Media A', media:'/image.png', shader:MEDIA_SHADER, ...look},
   '/specs/media-b.json': {title:'Media B', media:'/image.png?v=2', shader:MEDIA_SHADER, ...look},
   '/specs/plain.json': {title:'Plain', shader:PLAIN, ...look},
-  '/specs/blocks.json': {title:'Blocks', shader:PLAIN, ...look, charset:'\u2588\u2588', cell:10, aspect:.3},
+  ...Object.fromEntries(['2588', '2587', '258c', '2595', '2598', '259a', '259f'].map(code => [`/specs/block-${code}.json`,
+    {title:'Block', shader:PLAIN, ...look, charset:String.fromCodePoint(parseInt(code, 16)).repeat(2), cell:10, aspect:.3}])),
   '/specs/plain-scene.json': {title:'Plain', scene:'flow', shader:PLAIN, ...look},
   '/specs/broken-glsl.json': {title:'Broken', shader:'vec4 cell(vec2 uv){ this is not glsl }', ...look},
   '/specs/missing-media.json': {title:'Missing', media:'/missing.png', shader:MEDIA_SHADER, ...look},
@@ -269,15 +270,18 @@ try {
       try { await asciipaper.load('/specs/good.json'); } finally { window.fetch = real; }
       return true;
     })()`],
-    ['full blocks touch, even when the cell is taller than the font', `(async()=>{
-      await asciipaper.load('/specs/blocks.json');
-      const shot = asciipaper.capture(); window.__step(33);
-      const image = await createImageBitmap(await shot), c = document.createElement('canvas');
-      c.width = image.width; c.height = image.height;
-      const g = c.getContext('2d'); g.drawImage(image, 0, 0);
-      const px = g.getImageData(0, 0, c.width, c.height).data;
-      let dark = 0; for (let i = 0; i < px.length; i += 4) if (px[i] < 250) dark++;
-      if (dark) throw Error(dark + ' of ' + px.length / 4 + ' pixels are dark');
+    ['block characters fill their part of the cell, whatever the font', `(async()=>{
+      for (const [name, part] of Object.entries({2588:1, 2587:.875, '258c':.5, 2595:.125, 2598:.25, '259a':.5, '259f':.75})) {
+        await asciipaper.load('/specs/block-' + name + '.json');
+        const shot = asciipaper.capture(); window.__step(33);
+        const image = await createImageBitmap(await shot), c = document.createElement('canvas');
+        c.width = image.width; c.height = image.height;
+        const g = c.getContext('2d'); g.drawImage(image, 0, 0);
+        const px = g.getImageData(0, 0, c.width, c.height).data;
+        let sum = 0; for (let i = 0; i < px.length; i += 4) sum += px[i];
+        const light = sum / (px.length / 4) / 255;
+        if (Math.abs(light - part) > (part === 1 ? .002 : .02)) throw Error(name + ' covers ' + light + ' of its cell, not ' + part);
+      }
       return true;
     })()`],
     ['one bad frame does not stop the wallpaper', `(async()=>{

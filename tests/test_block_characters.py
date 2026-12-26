@@ -38,21 +38,31 @@ def channels(png):
 
 
 class BlockCharacters(unittest.TestCase):
-    def test_full_blocks_touch_in_a_cell_taller_than_the_font(self):
+    def light(self, character):
+        """How much of a field of one white character is lit, and its darkest sample, in a cell taller than the font."""
         if not ENGINE.exists():
             self.skipTest("build the engine first: make")
         with tempfile.TemporaryDirectory() as folder:
             spec, out = Path(folder) / "blocks.json", Path(folder) / "out.png"
             spec.write_text(json.dumps({"title": "Blocks", "shader": "vec4 cell(vec2 uv){return vec4(1.0,1.0,1.0,0.5);}",
-                                        "charset": "\u2588\u2588", "cell": 10, "aspect": .3, "background": "#000000"}))
+                                        "charset": character * 2, "cell": 10, "aspect": .3, "background": "#000000"}))
             done = subprocess.run([str(ENGINE), "--spec", str(spec), "--lib", str(ROOT / "wallpapers/lib"),
                                    "--snapshot", str(out), "--size", "200x120"], capture_output=True, text=True)
             if "no offscreen OpenGL ES 2" in done.stderr:
                 self.skipTest("no EGL surfaceless here")
             self.assertEqual(done.returncode, 0, done.stderr)
             rows, count = channels(out)
-        dark = sum(row[i] < 250 for row in rows for i in range(0, len(row), count))
-        self.assertEqual(dark, 0)
+        red = [row[i] for row in rows for i in range(0, len(row), count)]
+        return sum(red) / len(red) / 255, min(red)
+
+    def test_full_blocks_touch(self):
+        self.assertEqual(self.light("\u2588"), (1, 255))
+
+    def test_each_shape_covers_its_part_of_the_cell(self):
+        for character, part in {"\u2580": .5, "\u2584": .5, "\u2587": .875, "\u258c": .5, "\u2590": .5, "\u258f": .125,
+                                "\u2594": .125, "\u2595": .125, "\u2598": .25, "\u259a": .5, "\u259f": .75}.items():
+            with self.subTest(character=character):
+                self.assertAlmostEqual(self.light(character)[0], part, delta=.02)
 
 
 if __name__ == "__main__":

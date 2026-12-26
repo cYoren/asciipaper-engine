@@ -214,6 +214,19 @@ col=1.0-(1.0-col)*(1.0-clamp(leak*0.55*fxE.z,0.0,1.0));}
 gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
   const CPU_CELL = 'vec4 cell(vec2 uv){return texture2D(u_data,uv);}';
   const PAD = 3;
+  // The solid block characters U+2580 to U+259F as [left, top, right, bottom] in parts of a cell; null for all others.
+  function blockRects(code) {
+    const n = code - 0x2580;
+    if (n < 0 || n > 31 || n > 16 && n < 20) return null;
+    if (n === 0) return [[0, 0, 1, .5]];
+    if (n <= 8) return [[0, 1 - n / 8, 1, 1]];
+    if (n < 16) return [[0, 0, (16 - n) / 8, 1]];
+    if (n === 16) return [[.5, 0, 1, 1]];
+    if (n === 20) return [[0, 0, 1, .125]];
+    if (n === 21) return [[.875, 0, 1, 1]];
+    const quarters = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][n - 22];   // 1 top left, 2 top right, 4 bottom left, 8 bottom right
+    return [[0, 0, .5, .5], [.5, 0, 1, .5], [0, .5, .5, 1], [.5, .5, 1, 1]].filter((_, i) => quarters >> i & 1);
+  }
   // Look names, by index: the same tables as native/spec.c. A config may also give the index.
   const SHAPES = ['glyph', 'pixel', 'mosaic', 'dots', 'led', 'lego', 'cross', 'diamond', 'lines', 'diagonal', 'voxel', 'disco', 'cmyk', 'truchet', 'hex', 'crosshatch', 'stitch', 'stipple'];
   const DITHERS = ['none', 'bayer2', 'bayer4', 'bayer8', 'bayer16', 'halftone', 'radial', 'linesH', 'linesV', 'linesD', 'whiteNoise', 'blueNoise'];
@@ -373,15 +386,27 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
       const cjk = chars.some(c => /[\u2e80-\u9fff\uff65-\uff9f]/u.test(c));
       ax.font = `${cfg.weight || 400} ${.9 * Math.min(cw / (cjk ? 1 : .55), ch)}px ${cfg.font}`;
       ax.textAlign = 'center'; ax.textBaseline = 'middle'; ax.fillStyle = '#fff';
-      // Block characters have to touch, or a picture made of them gets dark lines, and not every font draws them as
-      // tall and wide as its line (Consolas on Windows). Whatever the full block leaves open, all of them stretch over.
-      const full = ax.measureText('\u2588'), fw = full.actualBoundingBoxLeft + full.actualBoundingBoxRight, fh = full.actualBoundingBoxAscent + full.actualBoundingBoxDescent;
-      const sx = fw > 0 ? Math.max(1, (cw + 1) / fw) : 1, sy = fh > 0 ? Math.max(1, (ch + 1) / fh) : 1;
+      // Block characters have to fit together to the pixel, and fonts do not agree on them (Consolas on Windows is
+      // short and lacks most), so the solid ones are drawn here. The shades keep the font's texture, stretched over
+      // what its full block leaves open. That is measured large, because some systems round it to a pixel.
+      const font = ax.font, size = parseFloat(font.match(/([\d.]+)px/)[1]);
+      ax.font = font.replace(/[\d.]+px/, '200px');
+      const full = ax.measureText('\u2588'), k = size / 200; ax.font = font;
+      const left = full.actualBoundingBoxLeft * k, right = full.actualBoundingBoxRight * k, up = full.actualBoundingBoxAscent * k, down = full.actualBoundingBoxDescent * k;
+      const sx = left + right > 0 ? Math.max(1, (cw + 1) / (left + right)) : 1, sy = up + down > 0 ? Math.max(1, (ch + 1) / (up + down)) : 1;
       chars.forEach((c, i) => {
-        const x = (i % atlasCols) * tile + PAD + cw / 2, y = Math.floor(i / atlasCols) * atlasRow + PAD + ch / 2;
-        if (!/[\u2580-\u259f]/.test(c) || sx === 1 && sy === 1) return ax.fillText(c, x, y);
-        ax.setTransform(sx, 0, 0, sy, sx > 1 ? x - sx * (full.actualBoundingBoxRight - full.actualBoundingBoxLeft) / 2 : x, sy > 1 ? y - sy * (full.actualBoundingBoxDescent - full.actualBoundingBoxAscent) / 2 : y);
-        ax.fillText(c, 0, 0); ax.setTransform(1, 0, 0, 1, 0, 0);
+        const x = (i % atlasCols) * tile + PAD, y = Math.floor(i / atlasCols) * atlasRow + PAD, rects = blockRects(c.codePointAt(0));
+        if (rects) {
+          ax.globalCompositeOperation = 'lighter';   // two halves of a pixel make a whole one
+          for (const [x0, y0, x1, y1] of rects) {   // outer edges reach into the padding, so neighbours touch
+            const l = x0 ? x0 * cw : -1, t = y0 ? y0 * ch : -1;
+            ax.fillRect(x + l, y + t, (x1 < 1 ? x1 * cw : cw + 1) - l, (y1 < 1 ? y1 * ch : ch + 1) - t);
+          }
+          ax.globalCompositeOperation = 'source-over';
+        } else if (/[\u2591-\u2593]/.test(c)) {
+          ax.setTransform(sx, 0, 0, sy, x + cw / 2 - (sx > 1 ? sx * (right - left) / 2 : 0), y + ch / 2 - (sy > 1 ? sy * (down - up) / 2 : 0));
+          ax.fillText(c, 0, 0); ax.setTransform(1, 0, 0, 1, 0, 0);
+        } else ax.fillText(c, x + cw / 2, y + ch / 2);
       });
       gl.activeTexture(gl.TEXTURE1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
       gl.useProgram(glyphProg);
