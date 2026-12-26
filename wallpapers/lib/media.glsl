@@ -15,7 +15,7 @@ uniform float vivid;        // 0..1: lift colours towards full brightness
 uniform vec3 tint, tint2;
 uniform float lens;         // magnify around the pointer
 uniform float ripple;       // clicks send a wave through the picture
-uniform float backdrop;     // 0..1: fill the rest of the screen with a dim, enlarged copy of the picture
+uniform float backdrop;     // 0..1: how far a picture that does not fill the screen melts into the rest of it (0 = it fades inside its own edge)
 uniform float warp;         // 0 none, 1 twirl, 2 spherize (pinch below 0), 3 ripple, 4 zigzag, 5 polar, 6 kaleidoscope, 7 shear, 8 droste, 9 tiles, 10 flag
 uniform float warpAmount;   // how strong; every warp moves slowly with time
 uniform float motion;       // 0 none, 1 shimmer, 2 pulse, 3 wave, 4 drift, 5 scan, 6 sparkle, 7 ripple
@@ -86,7 +86,16 @@ vec4 cell(vec2 uv){
   sc/=zoom;
   vec2 m=(uv-0.5)*sc+0.5-offset;
   float dim=1.0;
-  if(m.x<0.0||m.x>1.0||m.y<0.0||m.y>1.0){
+  bool outside=m.x<0.0||m.x>1.0||m.y<0.0||m.y>1.0;
+  if(warp<0.5){
+    // A picture that leaves room at the sides must not end in a line. It fades over its own edge into a short
+    // reflection of itself, so there is no seam and no second copy. Distances are in screen heights.
+    vec2 far=max(-m,m-1.0)/sc*k, gap=step(vec2(0.5005),sc*0.5+abs(offset));
+    float s=max(gap.x>0.5?far.x:-1.0,gap.y>0.5?far.y:-1.0);
+    dim=1.0-smoothstep(backdrop>0.0?-0.09:-0.16,max(backdrop*0.4,0.0),s);
+    if(dim<=0.0) return vec4(0.0);
+    if(outside) m=1.0-abs(1.0-mod(m,2.0));
+  } else if(outside){
     if(backdrop<=0.0) return vec4(0.0);
     sc=bc*0.85; m=(uv-0.5)*sc+0.5; dim=backdrop;   // a little enlarged: a backdrop, not a copy
   }
