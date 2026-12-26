@@ -51,6 +51,11 @@ def fontfile(explicit=None):
     return None
 
 
+def escape_filter(value):
+    """Escape a path for an ffmpeg filtergraph option (used inside single quotes)."""
+    return str(value).replace("\\", "\\\\").replace(":", "\\:")
+
+
 def draw(text, target, size=(1920, 1080), fontsize=None, font=None, ink="0xffffff", paper="0x000000"):
     """Write the text as a picture: one line per '\\n', centred, wrapped nowhere."""
     import_media.need("ffmpeg", "drawing the text")
@@ -61,13 +66,29 @@ def draw(text, target, size=(1920, 1080), fontsize=None, font=None, ink="0xfffff
         fontsize = int(min(height * 0.7 / len(lines), width * 1.5 / longest))
     fontsize = max(8, min(fontsize, height))
     work = Path(tempfile.mkdtemp(prefix="asciipaper-text-"))
-    (work / "text.txt").write_text(text, encoding="utf-8")
-    chosen = fontfile(font)
-    style = "drawtext=textfile=" + str(work / "text.txt") + (f":fontfile='{chosen}'" if chosen else "") + \
-            f":fontsize={fontsize}:fontcolor={ink}:x=(w-text_w)/2:y=(h-text_h)/2:line_spacing={(fontsize * 0.25):.0f}"
-    run = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color={paper}:s={width}x{height}",
-                          "-frames:v", "1", "-vf", style, "-update", "1", str(target)], capture_output=True, text=True)
-    shutil.rmtree(work, ignore_errors=True)
+    try:
+        textfile = work / "text.txt"
+        textfile.write_text(text, encoding="utf-8")
+        chosen = fontfile(font)
+        font_opt = ""
+        if chosen:
+            # A safe local name avoids filtergraph quoting trouble for fonts with ': or [ in their path.
+            suffix = Path(chosen).suffix
+            safe = work / ("font" + (suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix) else ".ttf"))
+            try:
+                safe.symlink_to(Path(chosen).resolve())
+            except OSError:
+                try:
+                    shutil.copyfile(chosen, safe)
+                except OSError:
+                    safe = None
+            font_opt = f":fontfile='{escape_filter(safe or chosen)}'"
+        style = f"drawtext=textfile='{escape_filter(textfile)}'{font_opt}" + \
+                f":fontsize={fontsize}:fontcolor={ink}:x=(w-text_w)/2:y=(h-text_h)/2:line_spacing={(fontsize * 0.25):.0f}"
+        run = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color={paper}:s={width}x{height}",
+                              "-frames:v", "1", "-vf", style, "-update", "1", str(target)], capture_output=True, text=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     if run.returncode or not Path(target).is_file():
         detail = run.stderr.strip() or "ffmpeg drew nothing"
         hint = " (no font: install one with fontconfig, or pass --font FILE.ttf)" if "fontfile" in detail else ""
@@ -96,20 +117,29 @@ def main():
     match = re.fullmatch(r"(\d{2,5})x(\d{2,5})", args.size)
     if not match:
         fail("--size is WIDTHxHEIGHT, e.g. 1920x1080")
+    width, height = int(match[1]), int(match[2])
+    if not width or not height:
+        fail("--size must have positive width and height")
     text = args.text.replace("\\n", "\n").strip()
     if not text:
         fail("no text to draw")
+    if args.fontsize is not None and args.fontsize < 1:
+        fail("--fontsize must be a positive number")
+    import_media.validate_options(args.cell, args.aspect, args.frame_width, import_media.MAX_FRAMES, None)
 
     out = Path(args.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
-    name = args.name or re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "text"
-    picture = out / (name + ".png")
-    draw(text, picture, size=(int(match[1]), int(match[2])), fontsize=args.fontsize, font=args.font,
-         ink=color(args.color, "--color"), paper=color(args.background, "--background"))
-
-    spec_path, media, frames, _ = import_media.port(
-        picture, out, name=name, charset_name=args.charset, cell=args.cell, aspect=args.aspect,
-        frame_width=args.frame_width, title=" ".join(text.split()))
+    name = import_media.safe_name(args.name if args.name is not None else
+                                 (re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "text"), "text")
+    work = Path(tempfile.mkdtemp(prefix="asciipaper-text-"))
+    try:
+        picture = work / (name + ".png")
+        draw(text, picture, size=(width, height), fontsize=args.fontsize, font=args.font,
+             ink=color(args.color, "--color"), paper=color(args.background, "--background"))
+        spec_path, media, frames, _ = import_media.port(
+            picture, out, name=name, charset_name=args.charset, cell=args.cell, aspect=args.aspect,
+            frame_width=args.frame_width, title=" ".join(text.split()))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     if args.json:
         print(spec_path.read_text(), end="")
     else:

@@ -60,6 +60,28 @@ class TextWallpaperTest(unittest.TestCase):
         self.assertIn("--size", self.run_tool("hi", "--size", "big").stderr)
         self.assertIn("--color", self.run_tool("hi", "--color", "nope").stderr)
 
+    def test_a_font_path_with_special_characters_draws(self):
+        font = subprocess.run(["fc-match", "-f", "%{file}", "monospace:bold"],
+                              capture_output=True, text=True).stdout.strip()
+        special = self.tmp / "a'b:c d.ttf"
+        shutil.copyfile(font, special)
+        run = self.run_tool("HI", "--font", str(special), "--name", "special-font")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((self.tmp / "out/special-font.json").is_file())
+        self.assertTrue((self.tmp / "out/special-font.png").is_file())
+
+    def test_a_failed_port_leaves_no_png_behind(self):
+        run = self.run_tool("HI", "--charset", "nope")
+        self.assertNotEqual(run.returncode, 0)
+        out = self.tmp / "out"
+        self.assertFalse(out.exists() and any(out.glob("*.png")), "a failed port must not leave its source PNG in the output")
+
+    def test_a_name_cannot_write_outside_the_output_directory(self):
+        run = self.run_tool("HI", "--name", "../escaped")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse((self.tmp / "escaped.json").exists())
+        self.assertTrue((self.tmp / "out/escaped.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

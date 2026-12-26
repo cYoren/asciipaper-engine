@@ -227,14 +227,34 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
   function ascii(config = {}) {
     const cfg = Object.assign({charset: ' .:-=+*#%@', cell: 8, aspect: .6, maxCells: 40000, background: '#080909',
       font: '"JetBrains Mono", ui-monospace, monospace', time: 0, period: 2000 * Math.PI, fill: 0}, config);
-    const chars = [...cfg.charset];
+    const number = (v, lo, hi, fallback) => {
+      if (v === undefined || v === null) return fallback;
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+    };
+    cfg.cell = number(cfg.cell, 1, Infinity, 8);
+    cfg.aspect = number(cfg.aspect, .1, Infinity, .6);
+    cfg.maxCells = number(cfg.maxCells, 100, Infinity, 40000);
+    cfg.fill = number(cfg.fill, 0, 1, 0);
+    cfg.weight = number(cfg.weight, 0, 900, 400);
+    cfg.pace = number(cfg.pace, .05, 2, 1);
+    cfg.time = number(cfg.time, -Infinity, Infinity, 0);
+    cfg.period = number(cfg.period, 0, Infinity, 0) || 2000 * Math.PI;
+    const chars = [...(cfg.charset || ' @')];
     if (chars.length > 256) throw new Error('asciipaper: charset is limited to 256 glyphs');
     const embedded = !!cfg.canvas;   // a canvas you placed yourself (a page section, a card): leave its layout alone
     const canvas = cfg.canvas || (document.body || document.documentElement).appendChild(document.createElement('canvas'));
     if (!embedded) canvas.style.cssText += ';position:fixed;inset:0;width:100vw;height:100vh;display:block';
-    canvas.addEventListener('webglcontextlost', e => e.preventDefault());
-    canvas.addEventListener('webglcontextrestored', () => location.reload());   // e.g. after suspend
+    const onLost = e => e.preventDefault();
+    const onRestored = () => location.reload();   // e.g. after suspend
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
     const gl = canvas.getContext('webgl', {antialias: false, depth: false, stencil: false, alpha: false, preserveDrawingBuffer: !!window.__asciipaperThumbnail || /[?&]thumbnail\b/.test(location.search)});
+    if (!gl) {
+      canvas.removeEventListener('webglcontextlost', onLost); canvas.removeEventListener('webglcontextrestored', onRestored);
+      if (!embedded) canvas.remove();
+      throw new Error('asciipaper: WebGL is unavailable');
+    }
 
     const compile = (type, code) => { const s = gl.createShader(type); gl.shaderSource(s, code); gl.compileShader(s);
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('asciipaper shader: ' + gl.getShaderInfoLog(s)); return s; };
@@ -246,13 +266,21 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
       for (const k of ['WRAP_S', 'WRAP_T']) gl.texParameteri(gl.TEXTURE_2D, gl[`TEXTURE_${k}`], gl.CLAMP_TO_EDGE);
       for (const k of ['MIN_FILTER', 'MAG_FILTER']) gl.texParameteri(gl.TEXTURE_2D, gl[`TEXTURE_${k}`], filter); return t; };
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const cellsTex = texture(0, gl.NEAREST), atlasTex = texture(1, gl.LINEAR), dataTex = texture(2, gl.NEAREST), lutTex = texture(3, gl.NEAREST);
-    const glyphProg = program(GLYPHS);
-    const cellProg = program(HEADER + (cfg.glsl || CPU_CELL) + CELL_MAIN);
+    let glyphProg, cellProg;
+    try { glyphProg = program(GLYPHS); cellProg = program(HEADER + (cfg.glsl || CPU_CELL) + CELL_MAIN); }
+    catch (error) {
+      for (const t of [cellsTex, atlasTex, dataTex, lutTex]) gl.deleteTexture(t);
+      gl.deleteBuffer(quad);
+      canvas.removeEventListener('webglcontextlost', onLost); canvas.removeEventListener('webglcontextrestored', onRestored);
+      if (!embedded) canvas.remove();
+      throw error;
+    }
     const fbo = gl.createFramebuffer();
     const bg = (cfg.background.match(/[0-9a-f]{2}/gi) || ['08', '09', '09']).map(h => parseInt(h, 16) / 255);
     gl.useProgram(glyphProg);
@@ -356,53 +384,97 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
       cfg.resize?.(scene);
     }
     addEventListener('resize', resize); resize();
+    let observer = null;
+    const onCanvasPointer = e => {
+      const r = canvas.getBoundingClientRect();
+      Object.assign(pointer, {x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, inside: true, moved: performance.now()});
+    };
     if (embedded) {
       // Pointer over an embedded canvas is measured against the canvas, not the page.
-      canvas.addEventListener('pointermove', e => {
-        const r = canvas.getBoundingClientRect();
-        Object.assign(pointer, {x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, inside: true, moved: performance.now()});
-      }, {passive: true});
-      if (typeof ResizeObserver === 'function') new ResizeObserver(resize).observe(canvas);
+      canvas.addEventListener('pointermove', onCanvasPointer, {passive: true});
+      if (typeof ResizeObserver === 'function') { observer = new ResizeObserver(() => resize()); observer.observe(canvas); }
     }
 
     const clicks = new Float32Array(24);
     const captures = [];
+    let dead = false, failure = null, rafId = 0;
     lastScene = scene;
     scene.capture = async () => {
       if (document.hidden) throw new Error('Open the preview before saving an image');
       const paused = options.paused;
       if (paused) set({paused: false});
-      try { return await new Promise((resolve, reject) => captures.push(() => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Image capture failed')), 'image/png'))); }
-      finally { if (paused) set({paused: true}); }
+      try {
+        return await new Promise((resolve, reject) => {
+          const entry = {done: false, timer: 0};
+          const finish = (error, blob) => { if (entry.done) return; entry.done = true; clearTimeout(entry.timer); error ? reject(error) : resolve(blob); };
+          entry.fail = finish;
+          entry.timer = setTimeout(() => {
+            const i = captures.indexOf(entry);
+            if (i >= 0) captures.splice(i, 1);
+            finish(new Error('Image capture timed out'));
+          }, 10000);
+          entry.run = () => clearTimeout(entry.timer) || canvas.toBlob(b => b ? finish(null, b) : finish(new Error('Image capture failed')), 'image/png');
+          if (dead) finish(new Error('Scene was replaced'));
+          else captures.push(entry);
+        });
+      } finally { if (paused) set({paused: true}); }
+    };
+    scene.destroy = () => {
+      if (dead) return;
+      dead = true;
+      cancelAnimationFrame(rafId); rafId = 0;
+      removeEventListener('resize', resize);
+      if (observer) observer.disconnect();
+      if (embedded) canvas.removeEventListener('pointermove', onCanvasPointer);
+      canvas.removeEventListener('webglcontextlost', onLost); canvas.removeEventListener('webglcontextrestored', onRestored);
+      for (const entry of captures.splice(0)) entry.fail(new Error('Scene was replaced'));
+      try {
+        for (const t of [cellsTex, atlasTex, dataTex, lutTex, ...Object.values(textures).map(t => t.tex)]) gl.deleteTexture(t);
+        gl.deleteFramebuffer(fbo); gl.deleteBuffer(quad);
+        gl.deleteProgram(glyphProg); gl.deleteProgram(cellProg);
+      } catch (_) {}
+      if (!embedded) canvas.remove();
+      if (lastScene === scene) lastScene = null;
     };
     let previous = 0;
     function frame(now) {
-      requestAnimationFrame(frame);
-      beat = now;
-      const dt = (previous ? Math.min(.1, (now - previous) / 1000) : 1 / 60) * options.speed * (cfg.pace || 1); previous = now;
-      scene.time = cfg.time + (scene.time - cfg.time + dt) % cfg.period;   // wrapped: floats stay precise for weeks
-      cfg.update?.(scene, dt);
-      gl.useProgram(cellProg);
-      if (scene.data) { gl.activeTexture(gl.TEXTURE2); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, scene.cols, scene.rows, gl.RGBA, gl.UNSIGNED_BYTE, scene.data); }
-      clicks.fill(0);
-      const shown = options.clicks ? pointer.clicks : [];
-      shown.forEach((c, i) => clicks.set([c.x, c.y, (now - c.time) / 1000], i * 3));
-      for (let i = shown.length; i < 8; i++) clicks[i * 3 + 2] = 1e4;
-      gl.uniform1f(cellProg.u('u_time'), scene.time);
-      gl.uniform2f(cellProg.u('u_tilt'), reactive.x, reactive.y); gl.uniform1f(cellProg.u('u_audio'), reactive.audio);
-      gl.uniform2f(cellProg.u('u_pointer'), pointer.x, pointer.y); gl.uniform2f(cellProg.u('u_velocity'), pointer.vx, pointer.vy);
-      gl.uniform1f(cellProg.u('u_down'), pointer.down ? 1 : 0); gl.uniform1f(cellProg.u('u_strength'), options.pointer);
-      gl.uniform1f(cellProg.u('u_idle'), (now - pointer.moved) / 1000); gl.uniform3fv(cellProg.u('u_clicks'), clicks);
-      for (const [name, value] of Object.entries(scene.uniforms)) {
-        const v = typeof value === 'number' ? [value] : value;
-        gl[`uniform${v.length}fv`](cellProg.u(name), v);
+      if (dead) return;
+      rafId = requestAnimationFrame(frame);
+      try {
+        const dt = (previous ? Math.min(.1, (now - previous) / 1000) : 1 / 60) * options.speed * cfg.pace; previous = now;
+        scene.time = cfg.time + (scene.time - cfg.time + dt) % cfg.period;   // wrapped: floats stay precise for weeks
+        cfg.update?.(scene, dt);
+        gl.useProgram(cellProg);
+        if (scene.data) { gl.activeTexture(gl.TEXTURE2); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, scene.cols, scene.rows, gl.RGBA, gl.UNSIGNED_BYTE, scene.data); }
+        clicks.fill(0);
+        const shown = options.clicks ? pointer.clicks : [];
+        shown.forEach((c, i) => clicks.set([c.x, c.y, (now - c.time) / 1000], i * 3));
+        for (let i = shown.length; i < 8; i++) clicks[i * 3 + 2] = 1e4;
+        gl.uniform1f(cellProg.u('u_time'), scene.time);
+        gl.uniform2f(cellProg.u('u_tilt'), reactive.x, reactive.y); gl.uniform1f(cellProg.u('u_audio'), reactive.audio);
+        gl.uniform2f(cellProg.u('u_pointer'), pointer.x, pointer.y); gl.uniform2f(cellProg.u('u_velocity'), pointer.vx, pointer.vy);
+        gl.uniform1f(cellProg.u('u_down'), pointer.down ? 1 : 0); gl.uniform1f(cellProg.u('u_strength'), options.pointer);
+        gl.uniform1f(cellProg.u('u_idle'), (now - pointer.moved) / 1000); gl.uniform3fv(cellProg.u('u_clicks'), clicks);
+        for (const [name, value] of Object.entries(scene.uniforms)) {
+          const v = typeof value === 'number' ? [value] : value;
+          gl[`uniform${v.length}fv`](cellProg.u(name), v);
+        }
+        if (scene.clearUniforms) {
+          for (const [name, n] of Object.entries(scene.clearUniforms)) gl[`uniform${n}fv`](cellProg.u(name), new Float32Array(n));
+          scene.clearUniforms = null;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, scene.cols, scene.rows); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.useProgram(glyphProg); gl.uniform1f(glyphProg.u('time'), scene.time); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        beat = now; failure = null;
+        for (const entry of captures.splice(0)) entry.run();
+      } catch (error) {
+        // Said once, and tried again on the next frame: a passing problem must not freeze the wallpaper for good.
+        if (!failure) reportError(error);
+        failure = error;
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, scene.cols, scene.rows); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.useProgram(glyphProg); gl.uniform1f(glyphProg.u('time'), scene.time); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      for (const capture of captures.splice(0)) capture();
     }
-    requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(frame);
     return scene;
   }
 
@@ -411,24 +483,55 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
   // frame is drawn small and handed to the shader as `media`, like asciipaper-engine does.
   const color = v => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16) / 255) : v;
   const LOOK = ['charset', 'cell', 'aspect', 'maxCells', 'background', 'font', 'time', 'period', 'fill', 'weight', 'shape', 'dither', 'palette', 'effects', 'interaction', 'pace', 'frameWidth'];
-  let live = null;   // the running spec: {uniforms, look} for patch()
+  let live = null;   // the running spec: {scene, uniforms, look} for patch()
+  function teardownLive() {
+    if (!live) return;
+    const old = live; live = null;
+    old.scene?.destroy?.();
+    if (old.ownedMedia) old.media?.remove();
+  }
 
-  function spec(s) {
-    if (s.scene) return import(window.__asciipaperLegacyURL || new URL('legacy.js', here)).then(module => module.run(s.scene, s));
+  function spec(s, mediaEl, ownedMedia = false) {
+    if (s.scene) {
+      teardownLive();
+      return import(window.__asciipaperLegacyURL || new URL('legacy.js', here)).then(module => {
+        const scene = module.run(s.scene, s);
+        if (scene) live = {scene, uniforms: {}, look: null, shader: s.glsl, sceneName: s.scene || null,
+          mediaUrl: s.mediaUrl || null, mediaType: s.mediaType || null, media: null, ownedMedia: false, legacy: true};
+        return scene;
+      });
+    }
+    teardownLive();
     const uniforms = {};
     for (const [k, v] of Object.entries(s.uniforms || {})) uniforms[k] = typeof v === 'boolean' ? +v : color(v);
-    live = {uniforms, look: JSON.stringify(LOOK.map(k => s[k])), shader: s.glsl};
+    const look = JSON.stringify(LOOK.map(k => s[k]));
     const config = {glsl: s.glsl, media: !!s.media};
     for (const k of LOOK) if (s[k] !== undefined) config[k] = s[k];
-    const el = s.media && document.getElementById('asciipaper-media');
+    const el = mediaEl || (s.media && document.getElementById('asciipaper-media')) || null;
+    if (s.media && !el) throw new Error('asciipaper: media element #asciipaper-media is missing');
     if (el && 'playbackRate' in el) { el.playbackRate = uniforms.speed || 1; el.play?.().catch(() => {}); }
-    live.media = el;
-    let frame = null, placeholder = false, sent = false;
+    let frame = null, placeholder = false, sent = false, mediaError = null;
+    if (el) {
+      const failed = () => {
+        if (mediaError) return;
+        mediaError = new Error('asciipaper: media failed to load');
+        reportError(mediaError);
+      };
+      if (el instanceof HTMLImageElement && el.complete && !el.naturalWidth) failed();
+      else if ('error' in el && el.error) failed();
+      else if (typeof el.addEventListener === 'function') el.addEventListener('error', failed, {once: true});
+    }
     // One still picture can hold every frame of an animation (`aframes` of them), so it is read once. Reading 8 MB of
     // pixels back on every frame took half a processor core. A GIF or a clip does change, and is read each time.
     const still = s.uniforms?.aframes && el instanceof HTMLImageElement;
-    return ascii(Object.assign(config, {
+    const scene = ascii(Object.assign(config, {
       update(scene) {
+        if (mediaError) throw mediaError;
+        for (const k of Object.keys(scene.uniforms)) if (!(k in uniforms) && k !== 'mediaSize') {
+          const old = scene.uniforms[k];
+          (scene.clearUniforms ||= {})[k] = Array.isArray(old) ? old.length : 1;
+          delete scene.uniforms[k];
+        }
         Object.assign(scene.uniforms, uniforms);
         if (sent) return;
         const w0 = el && (el.videoWidth || el.naturalWidth), h0 = el && (el.videoHeight || el.naturalHeight);
@@ -445,45 +548,91 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         }
         const {width, height} = frame.canvas;
         frame.drawImage(el, 0, 0, width, height);
-        scene.texture('media', width, height, new Uint8Array(frame.getImageData(0, 0, width, height).data.buffer));
+        let pixels;
+        try { pixels = frame.getImageData(0, 0, width, height).data; }
+        catch (error) { throw new Error('asciipaper: media cannot be read (cross-origin media needs CORS): ' + (error?.message || error)); }
+        scene.texture('media', width, height, new Uint8Array(pixels.buffer));
         scene.uniforms.mediaSize = [width, height];
         if (still && el.complete) { sent = true; frame = null; }   // complete: not while it is still arriving
       },
     }));
+    live = {scene, uniforms, look, shader: s.glsl, sceneName: s.scene || null,
+      mediaUrl: s.mediaUrl || null, mediaType: s.mediaType || null, media: el, ownedMedia};
+    return scene;
   }
 
   // ---- load(url): run a wallpaper spec straight from its JSON (pages served over http(s), where
   // fetch works: the Windows app, a local server). Resolves the shader file or the built-in media
   // shader, its `// defaults:` line, and the media element.
+  async function fetchResource(url, what) {
+    const response = await fetch(url, {cache: 'no-store'});
+    // WebKit answers a file:// request with status 0, and rejects the fetch when the file is missing.
+    if (!response.ok && response.status !== 0) throw new Error(`asciipaper: could not load ${what}: HTTP ${response.status} ${url}`);
+    return response;
+  }
   async function resolveSpec(url) {
-    const base = new URL(url, location.href), s = await (await fetch(base, {cache: 'no-store'})).json();
+    const base = new URL(url, location.href), s = await (await fetchResource(base, 'spec')).json();
     let glsl = s.shader ?? (s.media ? 'media' : null);
     if (typeof glsl !== 'string') throw new Error('asciipaper: a spec needs "shader" or "media"');
-    if (!/\bcell\s*\(/.test(glsl)) glsl = await (await fetch(glsl === 'media' ? new URL('media.glsl', here) : new URL(glsl, base), {cache: 'no-store'})).text();
+    if (!/\bcell\s*\(/.test(glsl)) glsl = await (await fetchResource(glsl === 'media' ? new URL('media.glsl', here) : new URL(glsl, base), 'shader')).text();
     const first = glsl.split('\n', 1)[0];
     const defaults = first.startsWith('// defaults:') ? JSON.parse(first.slice(12)) : {};
     return {...s, glsl, uniforms: {...defaults, ...s.uniforms}, mediaUrl: s.media && new URL(s.media, base).href};
   }
+  function whenMedia(el, url) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = error => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer); el.removeEventListener('load', ok); el.removeEventListener('loadeddata', ok); el.removeEventListener('error', bad);
+        error ? reject(error) : resolve();
+      };
+      const ok = () => {
+        if (!(el instanceof HTMLImageElement) && !el.videoWidth) finish(new Error('asciipaper: media is not a video: ' + url));
+        else finish();
+      };
+      const bad = () => finish(new Error('asciipaper: media failed to load: ' + url));
+      // A browser that saves power may hold a clip back until somebody touches the page. Then the scene starts without it.
+      const timer = setTimeout(finish, 10000);
+      if (el instanceof HTMLImageElement) {
+        if (el.complete) return el.naturalWidth ? finish() : bad();
+        el.addEventListener('load', ok); el.addEventListener('error', bad);
+      } else {
+        if (el.readyState >= 2 && el.videoWidth) return finish();
+        el.addEventListener('loadeddata', ok); el.addEventListener('error', bad);
+      }
+    });
+  }
   async function load(url) {
     const s = await resolveSpec(url);
-    if (s.scene) return (await import(new URL('legacy.js', here))).run(s.scene, s);
+    if (s.scene) return spec(s);
+    let el = null;
     if (s.mediaUrl) {
+      teardownLive();
       const still = s.mediaType?.startsWith('image/') || /\.(gif|png|jpe?g|webp|bmp|avif|apng)$/i.test(new URL(s.mediaUrl).pathname);
-      const el = document.createElement(still ? 'img' : 'video');
+      el = document.createElement(still ? 'img' : 'video');
       Object.assign(el, {id: 'asciipaper-media', hidden: true, src: s.mediaUrl, crossOrigin: 'anonymous'});
       if (!still) Object.assign(el, {muted: true, loop: true, autoplay: true, playsInline: true});
       document.body.append(el);
+      try { await whenMedia(el, s.mediaUrl); }
+      catch (error) { el.remove(); throw error; }
     }
-    return spec(s);
+    try { return spec(s, el, !!el); }
+    catch (error) { if (el) el.remove(); throw error; }
   }
   // patch(url): after the spec changed on disk. Uniform-only changes apply live; returns false when
-  // the page must reload (characters, size, shader, media…).
+  // the page must reload (characters, size, shader, media, scene).
   async function patch(url) {
-    if (!live) return false;
+    if (!live || live.legacy) return false;
     const s = await resolveSpec(url);
-    if (JSON.stringify(LOOK.map(k => s[k])) !== live.look || s.glsl !== live.shader) return false;
+    if (JSON.stringify(LOOK.map(k => s[k])) !== live.look || s.glsl !== live.shader ||
+        (s.scene || null) !== live.sceneName || (s.mediaUrl || null) !== live.mediaUrl ||
+        (s.mediaType || null) !== live.mediaType) return false;
+    const next = {};
+    for (const [k, v] of Object.entries(s.uniforms)) next[k] = typeof v === 'boolean' ? +v : color(v);
     for (const k of Object.keys(live.uniforms)) delete live.uniforms[k];
-    for (const [k, v] of Object.entries(s.uniforms)) live.uniforms[k] = typeof v === 'boolean' ? +v : color(v);
+    Object.assign(live.uniforms, next);
     if (live.media && 'playbackRate' in live.media) live.media.playbackRate = live.uniforms.speed || 1;
     return true;
   }

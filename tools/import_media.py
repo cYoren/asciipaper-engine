@@ -15,6 +15,7 @@ more detail than can be shown, and a whole clip stays in a few megabytes.
 """
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -22,11 +23,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME_WIDTH, MAX_FRAMES, MAX_FPS = 256, 600, 30
+MAX_DOWNLOAD = 64 * 1024 * 1024
 USER_AGENT = "asciipaper-engine (+https://github.com/cYoren/asciipaper-engine)"
 
 
@@ -39,14 +42,84 @@ def need(tool, what):
         fail(f"{what} needs {tool}. On Arch: sudo pacman -S ffmpeg; on Debian/Ubuntu: sudo apt install ffmpeg")
 
 
+def safe_name(value, fallback):
+    """A file stem that cannot escape the output directory or name a hidden file."""
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", str(value).strip()).strip("-")
+    if not name or set(name) == {"."}:
+        name = fallback
+    return name
+
+
+def check_number(value, flag, low, high=None, integer=False, exclusive=False):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        fail(f"{flag} must be a number")
+    if (number <= low if exclusive else number < low) or (high is not None and number > high) or not math.isfinite(number):
+        limit = f"greater than {low}" if exclusive else f"at least {low}"
+        if high is not None:
+            limit += f" and at most {high}"
+        fail(f"{flag} must be {limit}")
+    if integer and number != int(number):
+        fail(f"{flag} must be a whole number")
+    return int(number) if integer else number
+
+
+def validate_options(cell, aspect, frame_width=FRAME_WIDTH, max_frames=MAX_FRAMES, fps=None):
+    options = {
+        "cell": check_number(cell, "--cell", 1, None, True),
+        "aspect": check_number(aspect, "--aspect", .1, None),
+        "frame_width": check_number(frame_width, "--frame-width", 2, None, True),
+        "max_frames": check_number(max_frames, "--max-frames", 1, None, True),
+        "fps": None if fps is None else check_number(fps, "--fps", 0, None, exclusive=True),
+    }
+    return options
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme not in ("http", "https"):
+            raise ValueError("only http(s) URLs are supported")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        fail("only http(s) URLs are supported")
     need("ffmpeg", "reading a URL")
-    name = Path(url.split("?")[0]).name or "media"
-    target = Path(tempfile.mkdtemp(prefix="asciipaper-import-")) / name
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=60) as response, open(target, "wb") as out:
-        shutil.copyfileobj(response, out)
-    return target
+    raw = Path(urllib.parse.unquote(parsed.path)).name or "media"
+    suffix = Path(raw).suffix.lower()
+    suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ""
+    name = safe_name(Path(raw).stem, "media") + suffix
+    folder = Path(tempfile.mkdtemp(prefix="asciipaper-import-"))
+    target = folder / name
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        opener = urllib.request.build_opener(_SafeRedirect())
+        with opener.open(request, timeout=60) as response, open(target, "wb") as out:
+            final = urllib.parse.urlparse(response.geturl())
+            if final.scheme not in ("http", "https"):
+                fail("only http(s) URLs are supported")
+            length = (response.headers.get("Content-Length") or "").strip()
+            if length.isdigit() and int(length) > MAX_DOWNLOAD:
+                fail(f"download is larger than {MAX_DOWNLOAD // (1024 * 1024)} MB")
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD:
+                    fail(f"download is larger than {MAX_DOWNLOAD // (1024 * 1024)} MB")
+                out.write(chunk)
+        return target
+    except SystemExit:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    except Exception as error:
+        shutil.rmtree(folder, ignore_errors=True)
+        fail(f"can't download {url}: {error}")
 
 
 def media_info(path):
@@ -142,35 +215,50 @@ def port(source, out=".", name=None, charset_name="detailed", cell=7, aspect=0.5
     too (tools/text_wallpaper.py), so a ported wallpaper is always built the same way.
     """
     ramps = charset(charset_name)
+    options = validate_options(cell, aspect, frame_width, max_frames, fps)
+    cell, aspect, frame_width, max_frames, fps = (
+        options["cell"], options["aspect"], options["frame_width"], options["max_frames"], options["fps"])
     source = str(source)
     url = re.match(r"https?://", source)
+    if not url and re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", source):
+        fail("only http(s) URLs are supported")
     path = download(source) if url else Path(source).expanduser()
     if not url and not path.is_file():
         fail(f"no such file: {source}")
-
+    if name is not None:
+        name = safe_name(name, "ported")
+    else:
+        name = safe_name(path.stem.lower(), "ported")
     out = Path(out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
-    name = name or re.sub(r"[^a-z0-9]+", "-", path.stem.lower()).strip("-") or "ported"
-    media = out / (name + (path.suffix.lower() or ".bin"))
-    if path.resolve() != media.resolve():
-        shutil.copyfile(path, media)
-    if url:
-        shutil.rmtree(path.parent, ignore_errors=True)
-
-    width, height, clip_fps, count = media_info(media)
-    data, (w, h, frames, fps) = decode(media, width, height, fps or clip_fps, count, frame_width, max_frames)
-    frames_path = out / (media.name + ".frames")
-    frames_path.write_bytes(data)
-
-    uniforms, background = look(data[20:])
-    spec = {"title": title or name.replace("-", " ").capitalize(), "media": media.name, "charset": ramps,
-            "cell": cell, "aspect": aspect, "weight": 700, "fill": 0.25,
-            "background": background, "uniforms": uniforms}
-    spec_path = out / (name + ".json")
-    spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        width, height, clip_fps, count = media_info(path)
+        data, (w, h, frames, actual_fps) = decode(path, width, height, fps if fps is not None else clip_fps, count,
+                                                 frame_width, max_frames)
+        uniforms, background = look(data[20:])
+        media_name = name + (path.suffix.lower() or ".bin")
+        spec = {"title": title or name.replace("-", " ").capitalize(), "media": media_name, "charset": ramps,
+                "cell": cell, "aspect": aspect, "weight": 700, "fill": 0.25,
+                "background": background, "uniforms": uniforms}
+        out.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".asciipaper-import-", dir=out))
+        try:
+            shutil.copyfile(path, staging / media_name)
+            (staging / (media_name + ".frames")).write_bytes(data)
+            (staging / (name + ".json")).write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            media = out / media_name
+            frames_path = out / (media_name + ".frames")
+            spec_path = out / (name + ".json")
+            os.replace(staging / media_name, media)
+            os.replace(staging / (media_name + ".frames"), frames_path)
+            os.replace(staging / (name + ".json"), spec_path)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    finally:
+        if url:
+            shutil.rmtree(path.parent, ignore_errors=True)
     print(f"{spec_path}\t{w}x{h}, {frames} frame{'s' if frames != 1 else ''}"
-          f"{f', {fps:g} fps' if fps else ', still'}", file=sys.stderr)
-    return spec_path, media, frames_path, (w, h, frames, fps)
+          f"{f', {actual_fps:g} fps' if actual_fps else ', still'}", file=sys.stderr)
+    return spec_path, media, frames_path, (w, h, frames, actual_fps)
 
 
 def advice(spec_path, info=None):
