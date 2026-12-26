@@ -339,14 +339,39 @@ static int build_atlas(struct output *o) {
     pango_font_description_set_absolute_size(font, .9 * fmin(o->cell_w / (wide ? 1 : .55), o->cell_h) * PANGO_SCALE);
     if (P->weight) pango_font_description_set_weight(font, P->weight);
     pango_layout_set_font_description(layout, font);
+    // Block characters have to touch: whatever the font's full block leaves open, all of them stretch over (as asciipaper.js).
+    PangoRectangle full, line;
+    // Without hinting, which rounds to pixels: the stretch would magnify that.
+    PangoLayout *blocks = pango_cairo_create_layout(cr);
+    cairo_font_options_t *exact = cairo_font_options_create();
+    cairo_font_options_set_hint_style(exact, CAIRO_HINT_STYLE_NONE);
+    cairo_font_options_set_hint_metrics(exact, CAIRO_HINT_METRICS_OFF);
+    pango_cairo_context_set_font_options(pango_layout_get_context(blocks), exact);
+    cairo_font_options_destroy(exact);
+    pango_layout_set_font_description(blocks, font);
+    pango_layout_set_text(blocks, "\u2588", -1);
+    pango_layout_get_extents(blocks, &full, &line);
+    double fw = (double)full.width / PANGO_SCALE, fh = (double)full.height / PANGO_SCALE;
+    double fx = (double)full.x / PANGO_SCALE + fw / 2, fy = (double)full.y / PANGO_SCALE + fh / 2;
+    double sx = fw > 0 ? fmax(1, (o->cell_w + 1) / fw) : 1, sy = fh > 0 ? fmax(1, (o->cell_h + 1) / fh) : 1;
     int i = 0;
     for (const char *c = P->charset; *c && i < n; c = g_utf8_next_char(c), i++) {
         PangoRectangle ink, logical;
         pango_layout_set_text(layout, c, g_utf8_next_char(c) - c);
         pango_layout_get_pixel_extents(layout, &ink, &logical);
         // textAlign center, textBaseline middle
-        cairo_move_to(cr, (i % columns) * tile + PAD + o->cell_w / 2 - logical.width / 2.0, (i / columns) * row_h + PAD + o->cell_h / 2 - logical.height / 2.0);
-        pango_cairo_show_layout(cr, layout);
+        double x = (i % columns) * tile + PAD + o->cell_w / 2, y = (i / columns) * row_h + PAD + o->cell_h / 2;
+        gunichar u = g_utf8_get_char(c);
+        cairo_save(cr);
+        cairo_translate(cr, x, y);
+        int block = u >= 0x2580 && u <= 0x259f && (sx > 1 || sy > 1);
+        if (block) {
+            pango_layout_set_text(blocks, c, g_utf8_next_char(c) - c);
+            cairo_scale(cr, sx, sy);
+            cairo_move_to(cr, sx > 1 ? -fx : -logical.width / 2.0, sy > 1 ? -fy : -logical.height / 2.0);
+        } else cairo_move_to(cr, -logical.width / 2.0, -logical.height / 2.0);
+        pango_cairo_show_layout(cr, block ? blocks : layout);
+        cairo_restore(cr);
     }
     cairo_surface_flush(surface);
     int stride = cairo_image_surface_get_stride(surface);
@@ -358,7 +383,7 @@ static int build_atlas(struct output *o) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, w, h, 0, GL_ALPHA, GL_UNSIGNED_BYTE, pixels);
     free(pixels);
     o->tile = tile; o->atlas_w = w; o->atlas_h = h;
-    pango_font_description_free(font); g_object_unref(layout); cairo_destroy(cr); cairo_surface_destroy(surface);
+    pango_font_description_free(font); g_object_unref(layout); g_object_unref(blocks); cairo_destroy(cr); cairo_surface_destroy(surface);
     return 1;
 }
 

@@ -373,7 +373,16 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
       const cjk = chars.some(c => /[\u2e80-\u9fff\uff65-\uff9f]/u.test(c));
       ax.font = `${cfg.weight || 400} ${.9 * Math.min(cw / (cjk ? 1 : .55), ch)}px ${cfg.font}`;
       ax.textAlign = 'center'; ax.textBaseline = 'middle'; ax.fillStyle = '#fff';
-      chars.forEach((c, i) => ax.fillText(c, (i % atlasCols) * tile + PAD + cw / 2, Math.floor(i / atlasCols) * atlasRow + PAD + ch / 2));
+      // Block characters have to touch, or a picture made of them gets dark lines, and not every font draws them as
+      // tall and wide as its line (Consolas on Windows). Whatever the full block leaves open, all of them stretch over.
+      const full = ax.measureText('\u2588'), fw = full.actualBoundingBoxLeft + full.actualBoundingBoxRight, fh = full.actualBoundingBoxAscent + full.actualBoundingBoxDescent;
+      const sx = fw > 0 ? Math.max(1, (cw + 1) / fw) : 1, sy = fh > 0 ? Math.max(1, (ch + 1) / fh) : 1;
+      chars.forEach((c, i) => {
+        const x = (i % atlasCols) * tile + PAD + cw / 2, y = Math.floor(i / atlasCols) * atlasRow + PAD + ch / 2;
+        if (!/[\u2580-\u259f]/.test(c) || sx === 1 && sy === 1) return ax.fillText(c, x, y);
+        ax.setTransform(sx, 0, 0, sy, sx > 1 ? x - sx * (full.actualBoundingBoxRight - full.actualBoundingBoxLeft) / 2 : x, sy > 1 ? y - sy * (full.actualBoundingBoxDescent - full.actualBoundingBoxAscent) / 2 : y);
+        ax.fillText(c, 0, 0); ax.setTransform(1, 0, 0, 1, 0, 0);
+      });
       gl.activeTexture(gl.TEXTURE1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
       gl.useProgram(glyphProg);
       gl.uniform2f(glyphProg.u('grid'), cols, rows); gl.uniform2f(glyphProg.u('cell'), cw, ch);
