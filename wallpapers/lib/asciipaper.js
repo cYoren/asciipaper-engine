@@ -6,7 +6,7 @@
   if (window.asciipaper?.ascii) return;
   const here = document.currentScript?.src || location.href;   // lib/ (for media.glsl)
 
-  const options = Object.assign({fps: 24, idleFps: 12, quality: 1, pointer: 1, speed: .7, clicks: false, paused: false},
+  const options = Object.assign({fps: 30, idleFps: 20, quality: 1, pointer: 1, speed: .7, clicks: false, paused: false},
                                 window.__asciipaperOptions);
   const pointer = {x: .5, y: .5, vx: 0, vy: 0, down: false, inside: false, moved: -1e9, clicks: []};
   // Host-fed reactivity (audio level, tilt): a host page or app posts {type:'paper-reactive'}; with
@@ -84,7 +84,7 @@
   let configuredDpr = null;
   function set(next) {
     Object.assign(options, next);
-    options.fps = Math.max(1, Math.min(60, Number(options.fps) || 24));
+    options.fps = Math.max(1, Math.min(60, Number(options.fps) || 30));
     options.idleFps = Math.max(1, Math.min(options.fps, Number(options.idleFps) || options.fps));
     options.quality = Math.max(.5, Math.min(2, Number(options.quality) || 1));
     options.pointer = Math.max(0, Math.min(2, Number(options.pointer) || 0));
@@ -157,7 +157,7 @@ vec3 tone=k==0?vec3(0.0,0.68,0.94):k==1?vec3(0.93,0.0,0.55):k==2?vec3(1.0,0.95,0
 return col;}
 vec3 draw(vec2 p){vec4 d=at(p);vec2 l=fract(vec2(p.x,1.0-p.y)*grid);float g=floor(d.r*255.0+0.5),v=g/max(glyphs-1.0,1.0),s=floor(shape+0.5);
 vec3 under=bg+d.gba*fill*v,c=d.gba;
-if(s<0.5){float cols=floor(atlasSize.x/tile);vec2 uv=(vec2(mod(g,cols)*tile,floor(g/cols)*(ceil(cell.y)+pad*2.0))+pad+l*cell)/atlasSize;return mix(under,c,texture2D(atlas,uv).a);}
+if(s<0.5){float cols=floor(atlasSize.x/tile+0.5),row=floor((g+0.5)/cols);vec2 uv=(vec2((g-row*cols)*tile,row*(ceil(cell.y)+pad*2.0))+pad+l*cell)/atlasSize;return mix(under,c,texture2D(atlas,uv).a);}
 if(s>11.5&&s<12.5)return cmyk(p*grid*cell);
 vec2 q=(l-0.5)*cell;float r=min(cell.x,cell.y)*0.5,gap=max(1.0,r*0.12),k=0.0;
 if(g<0.5&&s!=4.0)return under;
@@ -423,10 +423,14 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
     const el = s.media && document.getElementById('asciipaper-media');
     if (el && 'playbackRate' in el) { el.playbackRate = uniforms.speed || 1; el.play?.().catch(() => {}); }
     live.media = el;
-    let frame = null, placeholder = false;
+    let frame = null, placeholder = false, sent = false;
+    // One still picture can hold every frame of an animation (`aframes` of them), so it is read once. Reading 8 MB of
+    // pixels back on every frame took half a processor core. A GIF or a clip does change, and is read each time.
+    const still = s.uniforms?.aframes && el instanceof HTMLImageElement;
     return ascii(Object.assign(config, {
       update(scene) {
         Object.assign(scene.uniforms, uniforms);
+        if (sent) return;
         const w0 = el && (el.videoWidth || el.naturalWidth), h0 = el && (el.videoHeight || el.naturalHeight);
         if (!w0) {   // no media, or not loaded yet: bind something, or the sampler reads the frame being drawn
           if (!placeholder) { scene.texture('media', 1, 1, new Uint8Array([0, 0, 0, 255])); scene.uniforms.mediaSize = [1, 1]; placeholder = true; }
@@ -443,6 +447,7 @@ gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}`;
         frame.drawImage(el, 0, 0, width, height);
         scene.texture('media', width, height, new Uint8Array(frame.getImageData(0, 0, width, height).data.buffer));
         scene.uniforms.mediaSize = [width, height];
+        if (still && el.complete) { sent = true; frame = null; }   // complete: not while it is still arriving
       },
     }));
   }

@@ -92,7 +92,7 @@ static const struct preset *pending;   // a reloaded spec waiting for a GL conte
 static const char *snapshot;           // render once to this PNG instead of running
 static const char *text_out;           // write the frame as plain text to this file
 
-static struct { double fps, idle_fps, quality, pointer, speed; int clicks; } options = {24, 12, 1, 1, 1, 0};   // speed: calm < 1 < lively
+static struct { double fps, idle_fps, quality, pointer, speed; int clicks; } options = {30, 20, 1, 1, 1, 0};   // speed: calm < 1 < lively
 // Host-fed reactivity (u_audio, u_tilt): a host app posts these while it draws; a render asks for them.
 static struct { float audio, tilt_x, tilt_y; } reactive;
 static char engine_json[4096];

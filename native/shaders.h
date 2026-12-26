@@ -53,7 +53,7 @@ static const char GLYPHS[] =
     "return col;}\n"
     "vec3 draw(vec2 p){vec4 d=at(p);vec2 l=fract(vec2(p.x,1.0-p.y)*grid);float g=floor(d.r*255.0+0.5),v=g/max(glyphs-1.0,1.0),s=floor(shape+0.5);\n"
     "vec3 under=bg+d.gba*fill*v,c=d.gba;\n"
-    "if(s<0.5){float cols=floor(atlasSize.x/tile);vec2 uv=(vec2(mod(g,cols)*tile,floor(g/cols)*(ceil(cell.y)+pad*2.0))+pad+l*cell)/atlasSize;return mix(under,c,texture2D(atlas,uv).a);}\n"
+    "if(s<0.5){float cols=floor(atlasSize.x/tile+0.5),row=floor((g+0.5)/cols);vec2 uv=(vec2((g-row*cols)*tile,row*(ceil(cell.y)+pad*2.0))+pad+l*cell)/atlasSize;return mix(under,c,texture2D(atlas,uv).a);}\n"
     "if(s>11.5&&s<12.5)return cmyk(p*grid*cell);\n"
     "vec2 q=(l-0.5)*cell;float r=min(cell.x,cell.y)*0.5,gap=max(1.0,r*0.12),k=0.0;\n"
     "if(g<0.5&&s!=4.0)return under;\n"
