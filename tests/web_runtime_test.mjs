@@ -152,6 +152,8 @@ try {
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
+  // A headless page may count as hidden, and the renderer refuses to save an image from a hidden page.
+  await call('Emulation.setFocusEmulationEnabled', {enabled: true});
   await call('Runtime.enable');
   await call('Page.enable');
   await call('Emulation.setDeviceMetricsOverride', {width: 640, height: 360, deviceScaleFactor: 1, mobile: false});
