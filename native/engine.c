@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <errno.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -30,6 +31,7 @@
 #include <wayland-client.h>
 #include <wayland-egl.h>
 #include "engine.h"
+#include "json.h"
 #include "spec.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
@@ -56,7 +58,7 @@ struct output {
     EGLSurface egl;
     int width, height, buf_w, buf_h;   // logical size; drawn size (scale x quality)
     double scale;
-    int configured, dirty, frame_pending, paused;
+    int configured, dirty, frame_pending, paused, failed;
     double last, previous;
     GLuint cells, atlas, data, fbo;
     float cell_w, cell_h, tile, atlas_w, atlas_h;
@@ -89,13 +91,19 @@ static float background[3];
 static const char *spec_path, *lib_dir = ".";
 static char spec_shader[4096];   // the spec's shader file, when it has one
 static const struct preset *pending;   // a reloaded spec waiting for a GL context to compile in
+static char pending_shader[4096];      // its shader path, committed only when it compiles
+static int inotify_fd = -1, spec_wd = -1, shader_wd = -1, engine_wd = -1, engine_parent_wd = -1;
+static char engine_parent_path[4000], shader_dir_path[4096];
 static const char *snapshot;           // render once to this PNG instead of running
 static const char *text_out;           // write the frame as plain text to this file
 
-static struct { double fps, idle_fps, quality, pointer, speed; int clicks; } options = {30, 20, 1, 1, 1, 0};   // speed: calm < 1 < lively
+struct engine_options { double fps, idle_fps, quality, pointer, speed; int clicks; };
+static const struct engine_options default_options = {30, 20, 1, 1, 1, 0};   // speed: calm < 1 < lively
+static struct engine_options options = {30, 20, 1, 1, 1, 0};
 // Host-fed reactivity (u_audio, u_tilt): a host app posts these while it draws; a render asks for them.
 static struct { float audio, tilt_x, tilt_y; } reactive;
-static char engine_json[4096];
+static char engine_json[4096], engine_dir[4000];
+static char paused_names[1024];
 
 static double now_seconds(void) {
     struct timespec t;
@@ -103,27 +111,61 @@ static double now_seconds(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+static double clampd(double v, double lo, double hi) {
+    if (!isfinite(v)) return lo;
+    return v < lo ? lo : v > hi ? hi : v;
+}
 
-// engine.json is flat JSON written by the launcher; read its numbers without a JSON library.
+static double option_number(const struct json *j, const char *key, double fallback) {
+    const struct json *v = json_get(j, key);
+    if (!v) return fallback;
+    if (v->type != JSON_NUMBER || !isfinite(v->number)) {
+        fprintf(stderr, "asciipaper-engine: %s: %s is not a finite number; using %g\n", engine_json, key, fallback);
+        return fallback;
+    }
+    return v->number;
+}
+
+// engine.json is flat JSON written by the launcher; a missing file restores the defaults.
 static int load_options(void) {
-    char text[4096] = "";
-    FILE *f = fopen(engine_json, "r");
-    if (f) { text[fread(text, 1, sizeof text - 1, f)] = 0; fclose(f); }
     double quality = options.quality;
-    const char *keys[] = {"\"fps\"", "\"idleFps\"", "\"quality\"", "\"pointer\"", "\"speed\""};
-    double *values[] = {&options.fps, &options.idle_fps, &options.quality, &options.pointer, &options.speed};
-    for (int i = 0; i < 5; i++) {
-        char *at = strstr(text, keys[i]);
-        if (at && (at = strchr(at, ':'))) *values[i] = strtod(at + 1, NULL);
+    options = default_options;
+    FILE *f = fopen(engine_json, "r");
+    if (f) {
+        char text[4096];
+        size_t n = fread(text, 1, sizeof text - 1, f);
+        int extra = fgetc(f);
+        fclose(f);
+        if (extra != EOF) {
+            fprintf(stderr, "asciipaper-engine: %s is larger than %d bytes; using defaults\n",
+                    engine_json, (int)sizeof text - 1);
+            return quality != options.quality;
+        }
+        text[n] = 0;
+        struct json *j = json_parse(text);
+        if (!j) {
+            fprintf(stderr, "asciipaper-engine: %s: %s; using defaults\n", engine_json, json_error());
+        } else if (j->type != JSON_OBJECT) {
+            fprintf(stderr, "asciipaper-engine: %s is not a JSON object; using defaults\n", engine_json);
+            json_free(j);
+        } else {
+            options.fps = option_number(j, "fps", options.fps);
+            options.idle_fps = option_number(j, "idleFps", options.idle_fps);
+            options.quality = option_number(j, "quality", options.quality);
+            options.pointer = option_number(j, "pointer", options.pointer);
+            options.speed = option_number(j, "speed", options.speed);
+            const struct json *clicks = json_get(j, "clicks");   // click effects (ripples) are opt-in
+            if (clicks && clicks->type != JSON_BOOL)
+                fprintf(stderr, "asciipaper-engine: %s: clicks is not true or false; using false\n", engine_json);
+            options.clicks = clicks && clicks->type == JSON_BOOL && clicks->number;
+            json_free(j);
+        }
     }
     options.fps = clampd(options.fps, 1, 60);
     options.idle_fps = clampd(options.idle_fps, 1, options.fps);
     options.quality = clampd(options.quality, .5, 2);
     options.pointer = clampd(options.pointer, 0, 2);
     options.speed = clampd(options.speed, .1, 2);
-    char *clicks = strstr(text, "\"clicks\"");   // click effects (ripples) are opt-in
-    options.clicks = clicks && (clicks = strchr(clicks, ':')) && !strncmp(clicks + 1 + strspn(clicks + 1, " \t"), "true", 4);
     return quality != options.quality;
 }
 
@@ -171,6 +213,56 @@ static int glyph_count(const struct preset *p) {
 }
 
 static uint8_t hex(const char *s) { char b[3] = {s[0], s[1], 0}; return strtol(b, NULL, 16); }
+
+// Watch the config directory; if it does not exist yet, watch the deepest existing ancestor.
+static void watch_engine_config(void) {
+    if (inotify_fd < 0) return;
+    if (engine_wd < 0) {
+        engine_wd = inotify_add_watch(inotify_fd, engine_dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE);
+        if (engine_wd >= 0) {
+            if (engine_parent_wd >= 0) {
+                inotify_rm_watch(inotify_fd, engine_parent_wd);
+                engine_parent_wd = -1;
+                engine_parent_path[0] = 0;
+            }
+            return;
+        }
+    }
+    if (engine_wd >= 0) return;
+    char parent[sizeof engine_dir];
+    snprintf(parent, sizeof parent, "%s", engine_dir);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return;
+    if (slash == parent) { if (parent[1]) parent[1] = 0; else return; } else *slash = 0;
+    for (;;) {
+        if (engine_parent_wd >= 0 && !strcmp(parent, engine_parent_path)) return;
+        int wd = inotify_add_watch(inotify_fd, parent, IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_CLOSE_WRITE);
+        if (wd >= 0) {
+            if (engine_parent_wd >= 0) inotify_rm_watch(inotify_fd, engine_parent_wd);
+            engine_parent_wd = wd;
+            snprintf(engine_parent_path, sizeof engine_parent_path, "%s", parent);
+            return;
+        }
+        slash = strrchr(parent, '/');
+        if (!slash) return;
+        if (slash == parent) { if (parent[1]) parent[1] = 0; else return; } else *slash = 0;
+    }
+}
+
+// Follow the shader when a reload moves it to another directory.
+static void watch_shader_dir(void) {
+    if (inotify_fd < 0 || !*spec_shader) return;
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", spec_shader);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
+    if (!*dir) snprintf(dir, sizeof dir, "/");
+    if (shader_wd >= 0 && !strcmp(dir, shader_dir_path)) return;
+    if (shader_wd >= 0 && shader_wd != spec_wd && shader_wd != engine_wd && shader_wd != engine_parent_wd)
+        inotify_rm_watch(inotify_fd, shader_wd);
+    snprintf(shader_dir_path, sizeof shader_dir_path, "%s", dir);
+    shader_wd = inotify_add_watch(inotify_fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
+}
 
 // Make `p` the preset being drawn: compile its cell program. Keeps the current one if it fails.
 static int use_preset(const struct preset *p) {
@@ -230,11 +322,14 @@ static void init_gl(void) {
 }
 
 // Glyphs rasterized at the exact cell size in drawn pixels, laid out as asciipaper.js does.
-static void build_atlas(struct output *o) {
+static int build_atlas(struct output *o) {
     int n = glyph_count(P), tile = (int)ceil(o->cell_w) + PAD * 2, row_h = (int)ceil(o->cell_h) + PAD * 2;
     GLint limit; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
     int columns = fmin(n, fmax(1, limit / tile)), w = tile * columns, h = row_h * ((n + columns - 1) / columns);
-    if (h > limit || w > limit) { fprintf(stderr, "asciipaper-engine: character atlas exceeds device texture limit\n"); exit(1); }
+    if (h > limit || w > limit) {
+        fprintf(stderr, "asciipaper-engine: character atlas exceeds device texture limit\n");
+        return 0;
+    }
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_A8, w, h);
     cairo_t *cr = cairo_create(surface);
     PangoLayout *layout = pango_cairo_create_layout(cr);
@@ -264,13 +359,16 @@ static void build_atlas(struct output *o) {
     free(pixels);
     o->tile = tile; o->atlas_w = w; o->atlas_h = h;
     pango_font_description_free(font); g_object_unref(layout); cairo_destroy(cr); cairo_surface_destroy(surface);
+    return 1;
 }
 
-static void make_current(struct output *o) {
+static int make_current(struct output *o) {
     if (!eglMakeCurrent(egl_display, o->egl, o->egl, egl_context)) {
-        fprintf(stderr, "asciipaper-engine: eglMakeCurrent failed\n");
-        exit(1);
+        fprintf(stderr, "asciipaper-engine: eglMakeCurrent failed on one monitor; skipping it\n");
+        o->failed = 1;
+        return 0;
     }
+    return 1;
 }
 
 // (Re)size an output's buffers, grid and atlas: after configure, a scale change or a quality change.
@@ -283,31 +381,43 @@ static void setup(struct output *o) {
     if ((snapshot || text_out) && !o->egl) {
         EGLint size[] = {EGL_WIDTH, o->buf_w, EGL_HEIGHT, o->buf_h, EGL_NONE};
         o->egl = eglCreatePbufferSurface(egl_display, egl_config, size);
-        make_current(o);
+        if (o->egl == EGL_NO_SURFACE || !make_current(o)) {
+            fprintf(stderr, "asciipaper-engine: can't create offscreen EGL surface\n");
+            o->failed = 1;
+            return;
+        }
         if (!glyph_prog) init_gl();
     } else if (snapshot || text_out) {
-        make_current(o);
+        if (!make_current(o)) return;
     } else if (!o->egl_window) {
         o->egl_window = wl_egl_window_create(o->surface, o->buf_w, o->buf_h);
         o->egl = eglCreateWindowSurface(egl_display, egl_config, (EGLNativeWindowType)o->egl_window, NULL);
-        make_current(o);
+        if (o->egl == EGL_NO_SURFACE || !make_current(o)) {
+            fprintf(stderr, "asciipaper-engine: can't create EGL surface for one monitor; skipping it\n");
+            o->failed = 1;
+            return;
+        }
         eglSwapInterval(egl_display, 0);   // pacing is ours; never block on vsync
         if (!glyph_prog) init_gl();
     } else {
         wl_egl_window_resize(o->egl_window, o->buf_w, o->buf_h, 0, 0);
-        make_current(o);
+        if (!make_current(o)) return;
     }
     if (pending) {   // a reloaded spec: compile it now that a context is current
         const struct preset *next = pending;
         const struct preset *old = P;
         pending = NULL;
         if (use_preset(next)) {
+            if (spec_path) snprintf(spec_shader, sizeof spec_shader, "%s", pending_shader);
+            watch_shader_dir();
             struct output *each;
             wl_list_for_each(each, &outputs, link) {
                 preset_destroy(old, &each->scene);
                 each->ntextures = 0;   // ponytail: the old textures leak on reload
                 each->dirty = 1;
             }
+        } else {
+            spec_free(next);
         }
     }
     struct scene *s = &o->scene;
@@ -331,7 +441,7 @@ static void setup(struct output *o) {
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o->cells, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    build_atlas(o);
+    if (!build_atlas(o)) { o->failed = 1; return; }
     glUseProgram(cell_prog);
     if (P->resize) P->resize(s);
     o->dirty = 0;
@@ -384,7 +494,7 @@ static const struct wl_callback_listener frame_listener = {frame_done};
 
 static void draw(struct output *o, double now) {
     struct scene *s = &o->scene;
-    make_current(o);
+    if (!make_current(o)) return;
     float dt = o->previous ? fmin(.1, now - o->previous) : 1 / 60.f;
     dt *= options.speed * (P->pace > 0 ? P->pace : 1);   // wallpaper time: the whole scene, its simulation and its media slow down together
     o->previous = now;
@@ -439,7 +549,10 @@ static void draw(struct output *o, double now) {
     if (snapshot || text_out) return;
     wl_callback_add_listener(wl_surface_frame(o->surface), &frame_listener, o);
     o->frame_pending = 1;
-    eglSwapBuffers(egl_display, o->egl);
+    if (!eglSwapBuffers(egl_display, o->egl)) {
+        fprintf(stderr, "asciipaper-engine: eglSwapBuffers failed on one monitor; skipping it\n");
+        o->failed = 1;
+    }
 }
 
 static int active(const struct output *o, double now) { return now - o->pointer.moved < 2; }
@@ -500,8 +613,17 @@ static void output_scale(void *data, struct wl_output *w, int32_t factor) {
     struct output *o = data;
     if (!fractional_manager && o->scale != factor) { o->scale = factor; o->dirty = 1; }
 }
+static int paused_name(const char *name) {
+    char copy[sizeof paused_names];
+    snprintf(copy, sizeof copy, "%s", paused_names);
+    for (char *save, *word = strtok_r(copy, " ", &save); word; word = strtok_r(NULL, " ", &save))
+        if (!strcmp(word, name)) return 1;
+    return 0;
+}
 static void output_name(void *data, struct wl_output *w, const char *name) {
-    snprintf(((struct output *)data)->name, sizeof ((struct output *)data)->name, "%s", name);
+    struct output *o = data;
+    snprintf(o->name, sizeof o->name, "%s", name);
+    if (paused_name(o->name)) o->paused = 1;
 }
 static void output_description(void *d, struct wl_output *w, const char *desc) {}
 static const struct wl_output_listener output_listener = {
@@ -611,6 +733,7 @@ static void read_command(int fd) {
     while ((end = strchr(buf, '\n'))) {
         *end = 0; line = buf;
         if (!strncmp(line, "pause", 5)) {
+            snprintf(paused_names, sizeof paused_names, "%s", line + 5);
             struct output *o;
             wl_list_for_each(o, &outputs, link) {
                 char names[sizeof buf];
@@ -651,8 +774,12 @@ static int dump_text(struct output *o, const char *path) {
             n++;
         }
     }
-    FILE *f = fopen(path, "wb");
+    char temp[4096];
+    int fd = -1;
+    if (snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", path) < (int)sizeof temp) fd = mkstemp(temp);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
     if (!f) {
+        if (fd >= 0) { close(fd); unlink(temp); }
         fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
         free(pixels);
         return 1;
@@ -668,8 +795,9 @@ static int dump_text(struct output *o, const char *path) {
         if (ok && row > 0) ok = fputc('\n', f) != EOF;
     }
     if (fclose(f) != 0) ok = 0;
+    if (ok && rename(temp, path) != 0) ok = 0;
+    if (!ok) { unlink(temp); fprintf(stderr, "asciipaper-engine: can't write %s\n", path); }
     free(pixels);
-    if (!ok) fprintf(stderr, "asciipaper-engine: can't write %s\n", path);
     return ok ? 0 : 1;
 }
 
@@ -692,8 +820,10 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
     o->scene.output = o; o->scene.pointer = &o->pointer; o->scene.time = P->time;
     wl_list_insert(&outputs, &o->link);
     setup(o);
+    if (o->failed) return 1;
     uint8_t *rgba = malloc((size_t)o->buf_w * o->buf_h * 4), *row = malloc((size_t)o->buf_w * 4);
     if (record_fps > 0) {   // warm up (simulations settle), then stream frames top row first
+        signal(SIGPIPE, SIG_IGN);   // let fwrite report a closed pipe instead of killing us
         double step = 1 / record_fps, now = 0;
         for (; now < warmup; now += step) draw(o, now);
         for (int i = 0, n = fmax(1, round(seconds * record_fps)); i < n; i++, now += step) {
@@ -703,9 +833,15 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
                 uint8_t *a = rgba + (size_t)y * o->buf_w * 4, *b = rgba + (size_t)(o->buf_h - 1 - y) * o->buf_w * 4;
                 memcpy(row, a, o->buf_w * 4); memcpy(a, b, o->buf_w * 4); memcpy(b, row, o->buf_w * 4);
             }
-            if (fwrite(rgba, (size_t)o->buf_w * o->buf_h * 4, 1, stdout) != 1) return 1;   // the reader went away
+            if (fwrite(rgba, (size_t)o->buf_w * o->buf_h * 4, 1, stdout) != 1) {   // the reader went away
+                fprintf(stderr, "asciipaper-engine: can't write frame stream\n");
+                return 1;
+            }
         }
-        fflush(stdout);
+        if (fflush(stdout) != 0 || ferror(stdout)) {
+            fprintf(stderr, "asciipaper-engine: can't write frame stream\n");
+            return 1;
+        }
         return 0;
     }
     int frames = fmax(1, seconds * 30);
@@ -726,51 +862,159 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
             out[y * stride + x] = (uint32_t)p[0] << 16 | p[1] << 8 | p[2];
         }
     cairo_surface_mark_dirty(image);
-    cairo_status_t status = cairo_surface_write_to_png(image, snapshot);
+    char temp[4096];
+    int fd = -1;
+    if (snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", snapshot) < (int)sizeof temp) fd = mkstemp(temp);
+    if (fd >= 0) close(fd);
+    cairo_status_t status = fd >= 0 ? cairo_surface_write_to_png(image, temp) : CAIRO_STATUS_WRITE_ERROR;
     cairo_surface_destroy(image); free(rgba);
-    if (status != CAIRO_STATUS_SUCCESS) { fprintf(stderr, "asciipaper-engine: can't write %s\n", snapshot); return 1; }
+    if (status != CAIRO_STATUS_SUCCESS || rename(temp, snapshot) != 0) {
+        if (fd >= 0) unlink(temp);
+        fprintf(stderr, "asciipaper-engine: can't write %s\n", snapshot);
+        return 1;
+    }
     return 0;
 }
 
-static void usage(const char *argv0) {
-    fprintf(stderr, "usage: %s PRESET | --spec WALLPAPER.json [--lib DIR]\n"
-                    "       [--snapshot OUT.png|-] [--text OUT.txt] [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]\npresets:", argv0);
-    for (int i = 0; presets[i]; i++) fprintf(stderr, " %s", presets[i]->name);
-    fputc('\n', stderr);
-    exit(2);
+static void usage(const char *argv0, int code) {
+    FILE *out = code ? stderr : stdout;
+    fprintf(out, "usage: %s PRESET | --spec WALLPAPER.json [--lib DIR]\n"
+                 "       [--snapshot OUT.png|-] [--text OUT.txt] [--size WxH] [--seconds S] [--pointer X,Y] [--record FPS [--warmup S]]\npresets:", argv0);
+    for (int i = 0; presets[i]; i++) fprintf(out, " %s", presets[i]->name);
+    fputc('\n', out);
+    exit(code);
+}
+
+static int parse_number(const char *opt, const char *text, double *out) {
+    char *end;
+    errno = 0;
+    double v = strtod(text, &end);
+    if (end == text || *end || errno == ERANGE || !isfinite(v)) {
+        fprintf(stderr, "asciipaper-engine: %s takes a finite number, got \"%s\"\n", opt, text);
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int parse_size(const char *text, int *w, int *h) {
+    char *end;
+    errno = 0;
+    long width = strtol(text, &end, 10);
+    if (end == text || *end != 'x' || errno == ERANGE) return 0;
+    const char *second = end + 1;
+    errno = 0;
+    long height = strtol(second, &end, 10);
+    if (end == second || *end || errno == ERANGE) return 0;
+    if (width < 1 || height < 1 || width > 7680 || height > 7680) return 0;
+    *w = (int)width; *h = (int)height;
+    return 1;
+}
+
+static int parse_pair(const char *opt, const char *text, float *a, float *b) {
+    double x, y;
+    char *end;
+    errno = 0;
+    x = strtod(text, &end);
+    if (end == text || *end != ',' || errno == ERANGE || !isfinite(x) || !parse_number(opt, end + 1, &y)) {
+        fprintf(stderr, "asciipaper-engine: %s takes X,Y numbers, got \"%s\"\n", opt, text);
+        return 0;
+    }
+    *a = x; *b = y;
+    return 1;
 }
 
 int main(int argc, char **argv) {
-    int snap_w = 1920, snap_h = 1080;
+    int snap_w = 1920, snap_h = 1080, headless = 0;
     double snap_seconds = 3, record_fps = 0, warmup = 0;
     float snap_x = -1, snap_y = -1;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--spec") && i + 1 < argc) spec_path = argv[++i];
-        else if (!strcmp(argv[i], "--snapshot") && i + 1 < argc) snapshot = argv[++i];
-        else if (!strcmp(argv[i], "--text") && i + 1 < argc) text_out = argv[++i];
-        else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &snap_w, &snap_h);
-        else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) snap_seconds = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--pointer") && i + 1 < argc) sscanf(argv[++i], "%f,%f", &snap_x, &snap_y);
-        else if (!strcmp(argv[i], "--audio") && i + 1 < argc) reactive.audio = fmin(1, fmax(0, atof(argv[++i])));
-        else if (!strcmp(argv[i], "--tilt") && i + 1 < argc) sscanf(argv[++i], "%f,%f", &reactive.tilt_x, &reactive.tilt_y);
-        else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_fps = fmin(120, fmax(1, atof(argv[++i])));
-        else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = fmax(0, atof(argv[++i]));
-        else if (!strcmp(argv[i], "--lib") && i + 1 < argc) lib_dir = argv[++i];
-        else for (int k = 0; presets[k]; k++) if (!strcmp(presets[k]->name, argv[i])) P = presets[k];
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) usage(argv[0], 0);
+        else if (!strcmp(arg, "--headless")) headless = 1;
+        else if (!strcmp(arg, "--spec") || !strcmp(arg, "--snapshot") || !strcmp(arg, "--text") ||
+                 !strcmp(arg, "--size") || !strcmp(arg, "--seconds") || !strcmp(arg, "--pointer") ||
+                 !strcmp(arg, "--audio") || !strcmp(arg, "--tilt") || !strcmp(arg, "--record") ||
+                 !strcmp(arg, "--warmup") || !strcmp(arg, "--lib")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "asciipaper-engine: %s needs a value\n", arg);
+                return 2;
+            }
+            const char *val = argv[++i];
+            double number = 0;
+            if (!strcmp(arg, "--spec")) spec_path = val;
+            else if (!strcmp(arg, "--snapshot")) snapshot = val;
+            else if (!strcmp(arg, "--text")) text_out = val;
+            else if (!strcmp(arg, "--lib")) lib_dir = val;
+            else if (!strcmp(arg, "--size")) {
+                if (!parse_size(val, &snap_w, &snap_h)) {
+                    fprintf(stderr, "asciipaper-engine: --size takes WIDTHxHEIGHT up to 7680x7680, got \"%s\"\n", val);
+                    return 2;
+                }
+            } else if (!strcmp(arg, "--seconds")) {
+                if (!parse_number(arg, val, &number) || number < 0) { if (number < 0) fprintf(stderr, "asciipaper-engine: --seconds cannot be negative\n"); return 2; }
+                snap_seconds = number;
+            } else if (!strcmp(arg, "--pointer")) {
+                if (!parse_pair(arg, val, &snap_x, &snap_y)) return 2;
+                if (snap_x < 0 || snap_x > 1 || snap_y < 0 || snap_y > 1) {
+                    fprintf(stderr, "asciipaper-engine: --pointer X,Y must be in 0..1, got \"%s\"\n", val);
+                    return 2;
+                }
+            } else if (!strcmp(arg, "--audio")) {
+                if (!parse_number(arg, val, &number)) return 2;
+                reactive.audio = fmin(1, fmax(0, number));
+            } else if (!strcmp(arg, "--tilt")) {
+                if (!parse_pair(arg, val, &reactive.tilt_x, &reactive.tilt_y)) return 2;
+                reactive.tilt_x = fmin(2, fmax(-2, reactive.tilt_x));
+                reactive.tilt_y = fmin(2, fmax(-2, reactive.tilt_y));
+            } else if (!strcmp(arg, "--record")) {
+                if (!parse_number(arg, val, &number) || number <= 0) { if (number <= 0) fprintf(stderr, "asciipaper-engine: --record takes a positive FPS\n"); return 2; }
+                record_fps = fmin(120, number);
+            } else if (!strcmp(arg, "--warmup")) {
+                if (!parse_number(arg, val, &number) || number < 0) { if (number < 0) fprintf(stderr, "asciipaper-engine: --warmup cannot be negative\n"); return 2; }
+                warmup = number;
+            }
+        } else if (arg[0] == '-') {
+            fprintf(stderr, "asciipaper-engine: unknown option %s\n", arg);
+            return 2;
+        } else {
+            int found = 0;
+            for (int k = 0; presets[k]; k++) if (!strcmp(presets[k]->name, arg)) { P = presets[k]; found = 1; break; }
+            if (!found) {
+                fprintf(stderr, "asciipaper-engine: unknown preset %s\n", arg);
+                return 2;
+            }
+        }
+    }
+    if (record_fps > 0) {
+        if (text_out) { fprintf(stderr, "asciipaper-engine: --record cannot be combined with --text\n"); return 2; }
+        if (snapshot && strcmp(snapshot, "-")) { fprintf(stderr, "asciipaper-engine: --record writes raw frames to stdout and cannot write --snapshot %s\n", snapshot); return 2; }
+        if (!snapshot) snapshot = "-";
+    }
+    if (snapshot && !strcmp(snapshot, "-") && record_fps <= 0) {
+        fprintf(stderr, "asciipaper-engine: --snapshot - needs --record FPS\n");
+        return 2;
+    }
+    if (headless && !snapshot && !text_out) {
+        fprintf(stderr, "asciipaper-engine: --headless needs --snapshot, --text or --record\n");
+        return 2;
     }
     if (spec_path && !(P = spec_load(spec_path, lib_dir, spec_shader, sizeof spec_shader))) return 1;
-    if (!P) usage(argv[0]);
+    if (!P) usage(argv[0], 2);
     prctl(PR_SET_PDEATHSIG, SIGTERM);   // leave with the launcher
     const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-    char dir[4000];
-    snprintf(dir, sizeof dir, config && *config ? "%s/asciipaper" : "%s/.config/asciipaper", config && *config ? config : home);
-    snprintf(engine_json, sizeof engine_json, "%s/engine.json", dir);
+    snprintf(engine_dir, sizeof engine_dir, config && *config ? "%s/asciipaper" : "%s/.config/asciipaper", config && *config ? config : home);
+    snprintf(engine_json, sizeof engine_json, "%s/engine.json", engine_dir);
     load_options();
 
     wl_list_init(&outputs);
     if (snapshot || text_out) {
+        // Exports are deterministic regardless of the user's live engine.json settings.
         options.quality = 1;
-        return take_snapshot(fmax(16, snap_w), fmax(16, snap_h), snap_seconds, snap_x, snap_y, record_fps, warmup);
+        options.speed = 1;
+        options.pointer = 1;
+        options.clicks = 0;
+        return take_snapshot(snap_w, snap_h, snap_seconds, snap_x, snap_y, record_fps, warmup);
     }
     display = wl_display_connect(NULL);
     if (!display) { fprintf(stderr, "asciipaper-engine: no Wayland display\n"); return 1; }
@@ -780,6 +1024,10 @@ int main(int argc, char **argv) {
     if (!compositor || !layer_shell) {
         fprintf(stderr, "asciipaper-engine: this compositor has no wlr-layer-shell, so wallpapers can't be drawn\n");
         return 1;
+    }
+    if (wl_list_empty(&outputs)) {
+        // Not an error: the lid may be closed, or the monitor asleep. One that appears later gets its wallpaper.
+        fprintf(stderr, "asciipaper-engine: no usable Wayland outputs yet (need wl_output version 3 or newer); waiting for one\n");
     }
     egl_display = eglGetDisplay((EGLNativeDisplayType)display);
     EGLint count;
@@ -798,23 +1046,35 @@ int main(int argc, char **argv) {
 
     int timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC), rate = 0;
     int watch = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    inotify_add_watch(watch, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
-    char spec_dir[4096] = "", shader_dir[4096] = "";
+    inotify_fd = watch;
+    watch_engine_config();
     if (spec_path) {   // edits to the spec or its shader file show up live
+        char spec_dir[4096] = "";
         snprintf(spec_dir, sizeof spec_dir, "%s", spec_path);
         *(strrchr(spec_dir, '/') ? strrchr(spec_dir, '/') : spec_dir) = 0;
-        inotify_add_watch(watch, *spec_dir ? spec_dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO);
-        snprintf(shader_dir, sizeof shader_dir, "%s", spec_shader);
-        if (strrchr(shader_dir, '/')) { *strrchr(shader_dir, '/') = 0; inotify_add_watch(watch, shader_dir, IN_CLOSE_WRITE | IN_MOVED_TO); }
+        spec_wd = inotify_add_watch(watch, *spec_dir ? spec_dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO);
+        watch_shader_dir();
     }
     struct pollfd fds[4] = {{wl_display_get_fd(display), POLLIN}, {timer, POLLIN}, {watch, POLLIN}, {0, POLLIN}};
     for (;;) {
         // Outputs that were just configured (or changed size or scale) draw right away.
         double now = now_seconds();
-        wl_list_for_each_safe(o, tmp, &outputs, link) if (o->configured && o->dirty) { setup(o); draw(o, now); }
+        wl_list_for_each_safe(o, tmp, &outputs, link)
+            if (o->configured && o->dirty) {   // a new size or spec is also a new chance for a monitor that failed
+                o->dirty = o->failed = 0;
+                setup(o);
+                if (!o->failed) draw(o, now);
+            }
+        int working = 0, broken = 0;
+        wl_list_for_each(o, &outputs, link) { if (o->failed) broken = 1; else working = 1; }
+        if (broken && !working) {   // the graphics driver was reset: only a fresh start brings the picture back
+            fprintf(stderr, "asciipaper-engine: every monitor failed; stopping so the service can start again\n");
+            return 1;
+        }
         int want = 0;   // 0 disarms the timer: nothing to draw, so don't wake up at all
         wl_list_for_each(o, &outputs, link)
-            if (o->configured && !o->paused) want = fmax(want, active(o, now) ? options.fps : options.idle_fps);
+            if (o->configured && !o->paused && !o->failed && !o->frame_pending)
+                want = fmax(want, active(o, now) ? options.fps : options.idle_fps);
         if (want != rate) arm(timer, rate = want);
 
         while (wl_display_prepare_read(display)) wl_display_dispatch_pending(display);
@@ -829,19 +1089,36 @@ int main(int argc, char **argv) {
             char events[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
             ssize_t n = read(watch, events, sizeof events);
             int options_changed = 0, spec_changed = 0;
+            const char *spec_name = spec_path ? (strrchr(spec_path, '/') ? strrchr(spec_path, '/') + 1 : spec_path) : NULL;
+            const char *shader_name = strrchr(spec_shader, '/') ? strrchr(spec_shader, '/') + 1 : NULL;
             for (char *e = events; n > 0 && e < events + n; e += sizeof(struct inotify_event) + ((struct inotify_event *)e)->len) {
-                const char *name = ((struct inotify_event *)e)->len ? ((struct inotify_event *)e)->name : "";
-                if (!strcmp(name, "engine.json")) options_changed = 1;
-                const char *spec_name = spec_path ? (strrchr(spec_path, '/') ? strrchr(spec_path, '/') + 1 : spec_path) : NULL;
-                const char *shader_name = strrchr(spec_shader, '/') ? strrchr(spec_shader, '/') + 1 : NULL;
-                if ((spec_name && !strcmp(name, spec_name)) || (shader_name && !strcmp(name, shader_name))) spec_changed = 1;
+                struct inotify_event *ev = (struct inotify_event *)e;
+                const char *name = ev->len ? ev->name : "";
+                if (ev->mask & IN_IGNORED) {
+                    if (ev->wd == engine_wd) { engine_wd = -1; watch_engine_config(); options_changed = 1; }
+                    if (ev->wd == spec_wd) spec_wd = -1;
+                    if (ev->wd == shader_wd) shader_wd = -1;
+                    if (ev->wd == engine_parent_wd) engine_parent_wd = -1;
+                    continue;
+                }
+                if (ev->mask & IN_Q_OVERFLOW) { options_changed = spec_changed = 1; continue; }
+                if (ev->wd == engine_wd && !strcmp(name, "engine.json")) options_changed = 1;
+                if (ev->wd == engine_parent_wd) {
+                    watch_engine_config();
+                    options_changed = 1;
+                }
+                if (spec_name && ev->wd == spec_wd && !strcmp(name, spec_name)) spec_changed = 1;
+                if (shader_name && ev->wd == shader_wd && !strcmp(name, shader_name)) spec_changed = 1;
             }
             if (options_changed && load_options())
                 wl_list_for_each(o, &outputs, link) o->dirty = 1;   // quality changed: new buffer size
-            if (spec_changed) {
-                const struct preset *next = spec_load(spec_path, lib_dir, spec_shader, sizeof spec_shader);
+            if (spec_changed && spec_path) {
+                char next_shader[4096] = "";
+                const struct preset *next = spec_load(spec_path, lib_dir, next_shader, sizeof next_shader);
                 if (next) {
+                    if (pending) spec_free(pending);
                     pending = next;
+                    snprintf(pending_shader, sizeof pending_shader, "%s", next_shader);
                     wl_list_for_each(o, &outputs, link) o->dirty = 1;   // setup() compiles it
                 }
             }
@@ -851,7 +1128,7 @@ int main(int argc, char **argv) {
             if (read(timer, &ticks, sizeof ticks) < 0) continue;
             now = now_seconds();
             wl_list_for_each(o, &outputs, link) {
-                if (!o->configured || o->dirty || o->paused || o->frame_pending) continue;
+                if (!o->configured || o->dirty || o->paused || o->frame_pending || o->failed) continue;
                 if (now - o->last >= 1 / (active(o, now) ? options.fps : options.idle_fps) - .002) { o->last = now; draw(o, now); }
             }
         }
