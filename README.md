@@ -258,7 +258,11 @@ Or run a whole spec file: `asciipaper.load('wallpapers/plasma.json')`.
 
 The runtime API: `ascii(config)`, `load(url)`, `patch(url)` (apply uniform-only edits to a
 running scene), `set(options)` (fps, idleFps, quality, speed, pointer, paused), `capture()`,
-`beat` (timestamp of the last drawn frame).
+`beat` (timestamp of the last successful draw). `load` rejects with an HTTP error when the spec
+or shader is missing, and when the media fails to load or cannot be read. `patch` returns false
+when the shader, look, media or scene changed. A scene has `destroy()`; loading another spec
+tears down the old scene, its listeners, GL resources and owned media. `capture()` rejects after
+two seconds if no frame arrives and restores the paused state.
 
 ## Credits
 
